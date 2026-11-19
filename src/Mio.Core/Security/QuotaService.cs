@@ -8,11 +8,14 @@ namespace Mio.Core.Security;
 public sealed class QuotaService(Database db, TimeZoneInfo zone) {
 	public string DayKey => TimeZoneInfo.ConvertTime(db.Clock.GetUtcNow(), zone).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
-	public bool TryRecord(string category, string? account_id = null, string? conversation_id = null, bool force = false) {
+	public bool TryRecord(string category, string? account_id = null, string? conversation_id = null, bool force = false, string? speaker_id = null) {
 		return db.Write(session => {
 			string day = DayKey;
 			JsonObject config = RuntimeConfig.Read(session);
 			JsonObject? person = account_id is null ? null : session.One("SELECT a.role,a.person_id,p.daily_quota_override,p.use_shared_pool FROM accounts a LEFT JOIN persons p USING(person_id) WHERE account_id=$p0 AND disabled=0", account_id) ?? throw DomainError.Forbidden();
+			if (speaker_id is not null && account_id is null) {
+				person = session.One("SELECT coalesce(a.role,'guest') AS role,p.person_id,p.daily_quota_override,p.use_shared_pool FROM persons p LEFT JOIN accounts a USING(person_id) WHERE p.person_id=$p0", speaker_id) ?? new JsonObject { ["role"] = "guest", ["person_id"] = speaker_id };
+			}
 			string? role = person?.Optional("role");
 			string? id = person?.Optional("person_id");
 			if (category == "chat" && role == "root") {

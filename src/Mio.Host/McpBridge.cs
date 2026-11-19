@@ -1,0 +1,87 @@
+﻿using System.Collections.Concurrent;
+using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Mio.Core;
+using Mio.Core.Domain;
+using Mio.Core.Engine;
+
+namespace Mio.Host;
+
+internal sealed class McpBridge(MioConfiguration settings, TraySecret secret) {
+	private static readonly JsonSerializerOptions ProtocolJson = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+	private readonly ConcurrentDictionary<string, TurnRequest> Turns = new();
+
+	public JsonObject Mount(TurnRequest turn) {
+		Turns[turn.TraceId] = turn;
+		string executable = Environment.ProcessPath!;
+		string[] args = Path.GetFileNameWithoutExtension(executable).Equals("dotnet", StringComparison.OrdinalIgnoreCase) ? [typeof(Program).Assembly.Location, "mcp-bridge"] : ["mcp-bridge"];
+		var endpoint = new UriBuilder(settings.ListenUrl) { Path = "/internal/mcp" };
+		if (!endpoint.Uri.IsLoopback) {
+			endpoint.Host = endpoint.Uri.HostNameType == UriHostNameType.IPv6 ? "::1" : "127.0.0.1";
+		}
+		return JsonSerializer.SerializeToNode(new { Name = "mio", Command = executable, Args = args, Env = new[] {
+			new { Name = "MIO_MCP_URL", Value = endpoint.Uri.AbsoluteUri }, new { Name = "MIO_MCP_TURN", Value = turn.TraceId }, new { Name = "MIO_MCP_SECRET", Value = secret.Text }
+		} }, ProtocolJson)!.AsObject();
+	}
+
+	public void Release(string trace_id) {
+		Turns.TryRemove(trace_id, out _);
+	}
+
+	public async Task<IResult> HandleAsync(HttpContext ctx) {
+		Access.RequireLocal(ctx);
+		if (!secret.Matches(ctx.Request.Headers["X-Mio-Tray-Secret"].ToString()) || !Turns.TryGetValue(ctx.Request.Headers["X-Mio-Turn"].ToString(), out TurnRequest? turn)) {
+			throw DomainError.Forbidden();
+		}
+		JsonObject frame = await ctx.Request.ReadFromJsonAsync<JsonObject>(ctx.RequestAborted) ?? throw DomainError.Invalid("缺少 MCP 请求");
+		if (frame["id"] is null) {
+			return Results.NoContent();
+		}
+		JsonObject reply = new() { ["jsonrpc"] = "2.0", ["id"] = frame["id"]!.DeepClone() };
+		switch (frame.Optional("method")) {
+		case "initialize":
+			reply["result"] = new JsonObject { ["protocolVersion"] = frame["params"]?["protocolVersion"]?.DeepClone() ?? "2024-11-05", ["capabilities"] = new JsonObject { ["tools"] = new JsonObject() }, ["serverInfo"] = new JsonObject { ["name"] = "mio", ["version"] = "2" } };
+			break;
+		case "ping":
+			reply["result"] = new JsonObject();
+			break;
+		case "tools/list":
+			reply["result"] = new JsonObject { ["tools"] = JsonSerializer.SerializeToNode(turn.Tools.Select(tool => new { tool.Name, tool.Description, tool.InputSchema }), ProtocolJson) };
+			break;
+		case "tools/call":
+			JsonObject parameters = frame["params"]!.AsObject();
+			JsonNode? value = await turn.InvokeAsync(parameters.Required("name"), parameters["arguments"]?.AsObject() ?? [], ctx.RequestAborted);
+			JsonNode content = value is JsonObject image && image.Optional("type") == "image" ? image : new JsonObject { ["type"] = "text", ["text"] = value?.ToJsonString(TurnRequest.PromptJson) ?? "null" };
+			reply["result"] = new JsonObject { ["content"] = new JsonArray(content), ["isError"] = value is JsonObject obj && obj.ContainsKey("error") };
+			break;
+		default:
+			reply["error"] = new JsonObject { ["code"] = -32601, ["message"] = "Method not found" };
+			break;
+		}
+		return Results.Json(reply);
+	}
+
+	public static async Task<int> RunAsync() {
+		var endpoint = new Uri(Environment.GetEnvironmentVariable("MIO_MCP_URL")!);
+		if (!endpoint.IsLoopback) {
+			return 1;
+		}
+		Console.InputEncoding = Encoding.UTF8;
+		Console.OutputEncoding = new UTF8Encoding(false);
+		using var client = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false }) { Timeout = Timeout.InfiniteTimeSpan };
+		client.DefaultRequestHeaders.Add("X-Mio-Tray-Secret", Environment.GetEnvironmentVariable("MIO_MCP_SECRET"));
+		client.DefaultRequestHeaders.Add("X-Mio-Turn", Environment.GetEnvironmentVariable("MIO_MCP_TURN"));
+		while (await Console.In.ReadLineAsync() is string line) {
+			using var body = new StringContent(line, Encoding.UTF8, "application/json");
+			using HttpResponseMessage response = await client.PostAsync(endpoint, body);
+			response.EnsureSuccessStatusCode();
+			string json = await response.Content.ReadAsStringAsync();
+			if (json.Length > 0) {
+				await Console.Out.WriteLineAsync(json);
+			}
+		}
+		return 0;
+	}
+}

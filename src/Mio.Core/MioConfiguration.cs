@@ -14,6 +14,7 @@ public sealed class MioConfiguration {
 
 public sealed class EngineOptions {
 	public string Provider { get; init; } = "dsh-acp";
+	public string DshProvider { get; init; } = "deepseek-account";
 	public string? DshExecutable { get; init; }
 	public string[] DshArguments { get; init; } = [];
 	public bool ElectronLauncher { get; init; }

@@ -7,6 +7,11 @@ using Mio.Core.Domain;
 namespace Mio.Core.Storage;
 
 public sealed class Database {
+	public event Action<Message, string>? ChannelInbound;
+	internal void NotifyInbound(Message message, string instance) {
+		ChannelInbound?.Invoke(message, instance);
+	}
+
 	public string DirectoryPath { get; }
 	public string FilePath => Path.Combine(DirectoryPath, "mio.sqlite");
 	public TimeProvider Clock { get; }

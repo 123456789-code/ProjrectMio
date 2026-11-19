@@ -3,13 +3,14 @@ using System.Net.WebSockets;
 using System.Security.Claims;
 using System.Text.Json;
 using System.Threading.Channels;
+using Mio.Core.Chat;
 using Mio.Core.Domain;
 using Mio.Core.Security;
 using Mio.Core.Storage;
 
 namespace Mio.Host;
 
-internal sealed class SocketHub(Database db, ApprovalService approvals, IHostApplicationLifetime lifetime) {
+internal sealed class SocketHub(Database db, ApprovalService approvals, IHostApplicationLifetime lifetime) : IRealtimeSink {
 	private sealed class Peer(ClaimsPrincipal user) {
 		public ClaimsPrincipal User { get; } = user;
 		public Channel<byte[]> Queue { get; } = Channel.CreateUnbounded<byte[]>(new UnboundedChannelOptions { SingleReader = true });

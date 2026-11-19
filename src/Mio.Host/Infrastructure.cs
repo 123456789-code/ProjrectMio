@@ -6,6 +6,7 @@ using System.Text.Json.Nodes;
 using System.Xml.Linq;
 using Microsoft.AspNetCore.DataProtection.Repositories;
 using Mio.Core;
+using Mio.Core.Chat;
 using Mio.Core.Domain;
 using Mio.Core.Engine;
 using Mio.Core.Plugins;
@@ -99,21 +100,23 @@ internal sealed class HostControl {
 	public int ExitCode { get; set; }
 }
 
-internal sealed class ChannelLifetime(PluginHost plugins, TrayTickets tickets, SocketHub hub) : IHostedService {
+internal sealed class ChannelLifetime(PluginHost plugins, TrayTickets tickets, SocketHub hub, ChatOrchestrator chat) : IHostedService {
 	public async Task StartAsync(CancellationToken cancellation_token) {
 		_ = tickets;
 		hub.Start();
+		chat.Start();
 		await plugins.StartAsync(cancellation_token);
 	}
 
 	public async Task StopAsync(CancellationToken cancellation_token) {
+		await chat.StopAsync();
 		hub.Stop();
 		await plugins.StopAsync();
 	}
 }
 
-internal sealed class OfflineEngine : IEngineControl {
-	public bool Ready => false;
+internal sealed class EngineControlService(IAgentEngine engine, ChatOrchestrator chat) : IEngineControl {
+	public bool Ready => engine.Ready;
 
 	private static DomainError Unavailable() {
 		return new DomainError(503, "ENGINE_UNAVAILABLE", "模型内核尚未接入");
@@ -128,7 +131,13 @@ internal sealed class OfflineEngine : IEngineControl {
 	}
 
 	public Task RestartAsync(CancellationToken cancellation_token) {
-		throw Unavailable();
+		if (!Ready) {
+			throw Unavailable();
+		}
+		if (chat.Stage != "idle") {
+			throw DomainError.Conflict("模型正在生成");
+		}
+		return engine.RestartAsync(cancellation_token);
 	}
 }
 

@@ -1,5 +1,6 @@
 ﻿using System.Text.Json.Nodes;
 using Microsoft.Net.Http.Headers;
+using Mio.Core.Chat;
 using Mio.Core.Domain;
 using Mio.Core.Engine;
 using Mio.Core.Storage;
@@ -32,7 +33,7 @@ internal static class ChatApi {
 		});
 	}
 
-	private static async Task<IResult> SendAsync(HttpContext ctx, string conversation_id, ChatRepository chat, SocketHub hub) {
+	private static async Task<IResult> SendAsync(HttpContext ctx, string conversation_id, ChatRepository chat, SocketHub hub, ChatOrchestrator orchestrator) {
 		var uploads = new List<Upload>();
 		string[] references = [];
 		string client_id;
@@ -66,6 +67,7 @@ internal static class ChatApi {
 		(JsonObject message, bool duplicate) = chat.Send(ctx.Role(), ctx.PersonId() ?? throw DomainError.Forbidden(), conversation_id, client_id, text, reply, references, uploads);
 		if (!duplicate) {
 			hub.ConversationEvent("message.created", conversation_id, new { ConversationId = conversation_id, Message = message });
+			orchestrator.Enqueue(message);
 		}
 		return Results.Json(new { Message = message, Deduplicated = duplicate }, statusCode: duplicate ? 200 : 202);
 	}

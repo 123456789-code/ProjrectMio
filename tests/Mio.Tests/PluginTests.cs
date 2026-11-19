@@ -10,7 +10,7 @@ using Xunit;
 namespace Mio.Tests;
 
 public sealed class PluginTests {
-	private sealed class SampleChannel : IChannelPlugin, IToolProvider {
+	internal sealed class SampleChannel : IChannelPlugin, IToolProvider {
 		public string ChannelId => "sample-main";
 		public string ChannelType => "sample";
 		public string DisplayName => "Sample";
@@ -56,11 +56,11 @@ public sealed class PluginTests {
 		await using var host = new TestHost(services => services.AddSingleton<IChannelPlugin>(plugin));
 		using HttpClient owner = await host.LoginAsync("owner");
 		string route = "/api/channels/sample-main";
-		Assert.Empty((await owner.GetFromJsonAsync<JsonObject>("/api/tools"))!["items"]!.AsArray());
+		Assert.DoesNotContain((await owner.GetFromJsonAsync<JsonObject>("/api/tools"))!["items"]!.AsArray(), tool => (string?)tool?["name"] == "sample_info");
 		(await owner.PostAsJsonAsync(route + "/toggle", new { Enabled = true }, Database.Json)).EnsureSuccessStatusCode();
 		Assert.True(plugin.Online);
 		(await owner.PostAsync(route + "/reconnect", null)).EnsureSuccessStatusCode();
-		Assert.Equal("sample_info", (string?)(await owner.GetFromJsonAsync<JsonObject>("/api/tools"))?["items"]?[0]?["name"]);
+		Assert.Contains((await owner.GetFromJsonAsync<JsonObject>("/api/tools"))!["items"]!.AsArray(), tool => (string?)tool?["name"] == "sample_info");
 		PluginHost registry = host.Services.GetRequiredService<PluginHost>();
 		Assert.Equal("sample-main", (string?)await registry.InvokeAsync("sample_info", [], CancellationToken.None));
 		HttpResponseMessage accepted = await owner.PostAsJsonAsync("/api/conversations/conv:owner/messages", new { ClientMsgId = Database.Id(), Text = "delivery" }, Database.Json);
@@ -75,6 +75,6 @@ public sealed class PluginTests {
 		Assert.Equal(HttpStatusCode.Conflict, (await owner.PostAsync("/api/deliveries/" + id + "/retry", null)).StatusCode);
 		(await owner.PostAsJsonAsync(route + "/toggle", new { Enabled = false }, Database.Json)).EnsureSuccessStatusCode();
 		Assert.False(plugin.Online);
-		Assert.Empty((await owner.GetFromJsonAsync<JsonObject>("/api/tools"))!["items"]!.AsArray());
+		Assert.DoesNotContain((await owner.GetFromJsonAsync<JsonObject>("/api/tools"))!["items"]!.AsArray(), tool => (string?)tool?["name"] == "sample_info");
 	}
 }

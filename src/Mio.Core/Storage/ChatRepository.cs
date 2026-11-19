@@ -20,7 +20,8 @@ public sealed class ChatRepository(Database db) {
 	}
 
 	public Message AppendInbound(string conversation_id, string channel_type, string channel_instance_id, string external_user_id, string display_name, string text, string? platform_event_id) {
-		return db.Write(session => {
+		bool created = false;
+		Message saved = db.Write(session => {
 			var repository = new Repository<Message>();
 			JsonObject? seen = session.One("SELECT message_id FROM messages WHERE source_channel=$p0 AND platform_event_id=$p1", channel_type, platform_event_id);
 			if (seen is not null) {
@@ -43,9 +44,14 @@ public sealed class ChatRepository(Database db) {
 				CreatedAt = now
 			};
 			repository.Insert(session, message);
+			created = true;
 			session.Execute("UPDATE conversations SET updated_at=$p1,last_message_at=$p1 WHERE conversation_id=$p0", conversation_id, now);
 			return message;
 		});
+		if (created) {
+			db.NotifyInbound(saved, channel_instance_id);
+		}
+		return saved;
 	}
 
 	public List<JsonObject> Conversations(string role, string? person_id, bool engine_ready) {

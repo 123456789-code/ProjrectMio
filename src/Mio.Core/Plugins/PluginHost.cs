@@ -7,6 +7,7 @@ namespace Mio.Core.Plugins;
 
 public sealed class ChannelContext(Database database, JsonObject settings) {
 	public Database Database { get; } = database;
+	public ChatRepository Inbound { get; } = new(database);
 	public JsonObject Settings { get; } = settings;
 }
 
@@ -64,6 +65,8 @@ public sealed class PluginHost(IEnumerable<IChannelPlugin> channels, IEnumerable
 	private readonly ConcurrentDictionary<string, bool> Enabled = new();
 	private readonly SemaphoreSlim Lifecycle = new(1);
 	private readonly IToolProvider[] Providers = [.. providers];
+
+	public IEnumerable<IChannelPlugin> EnabledChannels => Channels.Values.Where(plugin => IsEnabled(plugin.ChannelId));
 
 	public IChannelPlugin Get(string id) {
 		return Channels.GetValueOrDefault(id) ?? throw DomainError.Missing();

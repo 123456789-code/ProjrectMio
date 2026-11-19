@@ -1,6 +1,7 @@
 ﻿using System.Diagnostics;
 using System.Text.Json.Nodes;
 using Mio.Core;
+using Mio.Core.Chat;
 using Mio.Core.Domain;
 using Mio.Core.Engine;
 using Mio.Core.Plugins;
@@ -93,7 +94,7 @@ internal static class ControlApi {
 		return row;
 	}
 
-	private static object Status(Database db, QuotaService quotas, PluginHost plugins, MioConfiguration settings, IEngineControl engine) {
+	private static object Status(Database db, QuotaService quotas, PluginHost plugins, MioConfiguration settings, IAgentEngine engine, ChatOrchestrator chat) {
 		using Process process = Process.GetCurrentProcess();
 		using SqlSession session = db.Open();
 		JsonObject config = RuntimeConfig.Read(session);
@@ -101,7 +102,7 @@ internal static class ControlApi {
 		string blob_dir = Path.Combine(db.DirectoryPath, "attachments");
 		return new {
 			Host = new { Version = "1.0.0", Platform = OperatingSystem.IsWindows() ? "windows" : "linux", Pid = Environment.ProcessId, UptimeSec = (long)(DateTime.UtcNow - process.StartTime.ToUniversalTime()).TotalSeconds, MemoryMib = process.WorkingSet64 / (1024 * 1024), DotnetVersion = Environment.Version.ToString(), RemoteProxyMode = settings.TrustForwardedHeaders },
-			Engine = new { Name = settings.Engine.Provider, engine.Ready, ActiveScopes = 0, Stage = engine.Ready ? "idle" : "offline", Since = process.StartTime.ToUniversalTime() },
+			Engine = new { engine.Name, engine.Ready, ActiveScopes = engine.ActiveScopeCount, chat.Stage, Since = process.StartTime.ToUniversalTime() },
 			Channels = plugins.Statuses(),
 			Queues = new { QueuedMessages = session.Count("SELECT count(*) FROM messages WHERE status='queued'"), PendingDeliveries = session.Count("SELECT count(*) FROM deliveries WHERE status='queued'"), PendingApprovals = session.Count("SELECT count(*) FROM approvals WHERE status='pending' AND expires_at>$p0", db.Now), PendingReminders = session.Count("SELECT count(*) FROM reminders WHERE status='pending'") },
 			UsageToday = new { DayKey = day, ChatCalls = Calls("chat"), MemoryConsolidationCalls = Calls("memory_consolidation"), MemoryConsolidationCap = config["memory"]!["daily_consolidation_cap"], InitiativeCalls = Calls("initiative"), ReminderCalls = Calls("reminder"), GuestSharedUsed = session.Count("SELECT count(*) FROM usage_records WHERE day_key=$p0 AND counted_in_shared_pool=1", day), GuestSharedCap = config["quotas"]!["guest_shared_pool_daily"] },

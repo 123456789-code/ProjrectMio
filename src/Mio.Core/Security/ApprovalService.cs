@@ -59,6 +59,43 @@ public sealed class ApprovalService(Database db) {
 		return approval;
 	}
 
+	public async Task<bool> WaitForResolutionAsync(string approval_id, CancellationToken token) {
+		var resolved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+		void OnChanged(string name, object data) {
+			if (name == "approval.resolved" && data is JsonObject row && row.Optional("approval_id") == approval_id) {
+				resolved.TrySetResult();
+			}
+		}
+		Changed += OnChanged;
+		try {
+			using SqlSession session = db.Open();
+			JsonObject row = session.One("SELECT status,expires_at FROM approvals WHERE approval_id=$p0", approval_id) ?? throw DomainError.Missing();
+			if (row.Required("status") == "pending") {
+				TimeSpan remaining = DateTimeOffset.Parse(row.Required("expires_at")) - db.Clock.GetUtcNow();
+				if (remaining > TimeSpan.Zero) {
+					try {
+						await resolved.Task.WaitAsync(remaining, db.Clock, token);
+					}
+					catch (TimeoutException) { }
+				}
+				Expire();
+				row = session.One("SELECT status FROM approvals WHERE approval_id=$p0", approval_id)!;
+			}
+			return row.Required("status") is "approved" or "auto_approved";
+		}
+		catch (OperationCanceledException) when (token.IsCancellationRequested) {
+			using SqlSession session = db.Open();
+			JsonObject? expired = session.One("UPDATE approvals SET status='expired',resolved_at=$p1 WHERE approval_id=$p0 AND status='pending' RETURNING approval_id,status,resolved_at", approval_id, db.Now);
+			if (expired is not null) {
+				Changed?.Invoke("approval.resolved", expired);
+			}
+			throw;
+		}
+		finally {
+			Changed -= OnChanged;
+		}
+	}
+
 	public void Expire() {
 		using SqlSession session = db.Open();
 		foreach (JsonObject row in session.Rows("UPDATE approvals SET status='expired',resolved_at=$p0 WHERE status='pending' AND expires_at<=$p0 RETURNING approval_id,status,resolved_at", db.Now)) {

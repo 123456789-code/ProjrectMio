@@ -9,6 +9,8 @@ using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.FileProviders;
 using Mio.Core;
+using Mio.Core.Chat;
+using Mio.Core.Tools;
 using Mio.Core.Domain;
 using Mio.Core.Engine;
 using Mio.Core.Plugins;
@@ -21,6 +23,9 @@ public partial class Program {
 	public static async Task<int> Main(string[] args) {
 		bool has_command = args.Length > 0 && !args[0].StartsWith('-');
 		string command = has_command ? args[0] : "run";
+		if (command == "mcp-bridge") {
+			return await McpBridge.RunAsync();
+		}
 		var builder = WebApplication.CreateBuilder(command == "run" ? (has_command ? args[1..] : args) : []);
 		builder.Logging.ClearProviders().AddJsonConsole();
 		builder.Configuration.AddJsonFile("mio.local.json", optional: true).AddEnvironmentVariables().AddEnvironmentVariables("MIO_");
@@ -39,7 +44,26 @@ public partial class Program {
 		builder.Services.AddSingleton<SocketHub>();
 		builder.Services.AddSingleton(services => TraySecret.Create(services.GetRequiredService<Database>()));
 		builder.Services.AddSingleton<TrayTickets>();
-		builder.Services.AddSingleton<IEngineControl, OfflineEngine>();
+		builder.Services.AddSingleton<HttpClient>();
+		builder.Services.AddSingleton<ContextBuilder>();
+		builder.Services.AddSingleton<ChatOrchestrator>();
+		builder.Services.AddSingleton<IRealtimeSink>(services => services.GetRequiredService<SocketHub>());
+		builder.Services.AddSingleton<IToolProvider, HostNativeToolProvider>();
+		builder.Services.AddSingleton<IToolProvider, TerritoryToolProvider>();
+		builder.Services.AddSingleton<IToolProvider, ShellToolProvider>();
+		builder.Services.AddSingleton<IToolProvider, WebToolProvider>();
+		builder.Services.AddSingleton<IToolProvider, PythonToolProvider>();
+		builder.Services.AddSingleton<McpBridge>();
+		builder.Services.AddSingleton<IAgentEngine>(services => {
+			MioConfiguration settings = services.GetRequiredService<MioConfiguration>();
+			McpBridge bridge = services.GetRequiredService<McpBridge>();
+			return settings.Engine.Provider switch {
+				"deepseek-api" => new DeepSeekApiEngine(settings.Engine, services.GetRequiredService<HttpClient>()),
+				"dsh-acp" => new DshAcpEngine(services.GetRequiredService<Database>(), settings, services.GetRequiredService<ApprovalService>(), bridge.Mount, bridge.Release),
+				_ => throw new InvalidOperationException("未知引擎 " + settings.Engine.Provider)
+			};
+		});
+		builder.Services.AddSingleton<IEngineControl, EngineControlService>();
 		builder.Services.AddSingleton<HostControl>();
 		builder.Services.AddSingleton<HostLog>();
 		builder.Services.AddSingleton<ILoggerProvider>(services => services.GetRequiredService<HostLog>());
@@ -128,7 +152,7 @@ public partial class Program {
 		MioConfiguration settings = app.Services.GetRequiredService<MioConfiguration>();
 		app.Use(async (context, next) => {
 			try {
-				if (context.Request.Path.StartsWithSegments("/api/auth/tray-ticket", StringComparison.OrdinalIgnoreCase) || context.Request.Path.StartsWithSegments("/api/auth/ticket", StringComparison.OrdinalIgnoreCase)) {
+				if (context.Request.Path.StartsWithSegments("/internal/mcp") || context.Request.Path.StartsWithSegments("/api/auth/tray-ticket", StringComparison.OrdinalIgnoreCase) || context.Request.Path.StartsWithSegments("/api/auth/ticket", StringComparison.OrdinalIgnoreCase)) {
 					Access.RequireLocal(context);
 				}
 				await next(context);
@@ -176,6 +200,7 @@ public partial class Program {
 			int code = status.HttpContext.Response.StatusCode;
 			await Access.Error(status.HttpContext, new DomainError(code, code switch { 401 => "UNAUTHENTICATED", 403 => "FORBIDDEN", 404 => "NOT_FOUND", _ => "HTTP_ERROR" }, code == 401 ? "请先登录" : ReasonPhrases.GetReasonPhrase(code)));
 		});
+		app.MapPost("/internal/mcp", (HttpContext ctx, McpBridge bridge) => bridge.HandleAsync(ctx));
 		app.MapGroup("/api").RequireAuthorization().MapAuthenticated();
 		AuthApi.MapPublic(app);
 		string web = Path.GetFullPath(settings.WebDistPath);
