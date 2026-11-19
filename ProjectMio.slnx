@@ -1,0 +1,5 @@
+<Solution>
+	<Project Path="src/Mio.Core/Mio.Core.csproj" />
+	<Project Path="src/Mio.Host/Mio.Host.csproj" />
+	<Project Path="tests/Mio.Tests/Mio.Tests.csproj" />
+</Solution>
