@@ -1,0 +1,36 @@
+{
+  "ListenUrl": "http://127.0.0.1:18765",
+  "PublicOrigins": [],
+  "TrustForwardedHeaders": false,
+  "StateDirectory": "runtime",
+  "TerritoryRoot": "D:\\Fish",
+  "WebDistPath": "web/dist",
+  "TimeZone": "Asia/Shanghai",
+  "Engine": {
+    "Provider": "dsh-acp",
+    "DshExecutable": "C:\\Program Files\\DeepSeek Harness\\DeepSeek Harness.exe",
+    "DshArguments": [
+      "--expose-internals",
+      "C:\\Program Files\\DeepSeek Harness\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-desktop-host\\lib\\cli.js"
+    ],
+    "ElectronLauncher": true,
+    "Model": "deepseek-flash",
+    "DeepSeekApiBaseUrl": "https://api.deepseek.com",
+    "DeepSeekApiKeyEnv": "DEEPSEEK_API_KEY"
+  },
+  "Tools": {
+    "PythonInterpreter": "",
+    "ShellExecutable": ""
+  },
+  "Channels": {
+    "Qq": {
+      "Enabled": false,
+      "Endpoint": "ws://127.0.0.1:3001",
+      "TokenEnv": "MIO_NAPCAT_TOKEN",
+      "NapCatConfigPath": "",
+      "BotId": "",
+      "AttachmentRoots": [],
+      "ImageCacheRoots": []
+    }
+  }
+}

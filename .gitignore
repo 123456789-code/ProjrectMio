@@ -1,0 +1,27 @@
+# .NET / Visual Studio
+bin/
+obj/
+.vs/
+*.user
+*.suo
+*.pdb
+TestResults/
+
+# Runtime & local secrets (never commit user data)
+runtime/
+*.local.json
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+logs/
+backups/
+
+# Node / Frontend
+web/node_modules/
+web/dist/
+web/.vite/
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
