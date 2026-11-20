@@ -9,6 +9,8 @@ using Mio.Core;
 using Mio.Core.Chat;
 using Mio.Core.Domain;
 using Mio.Core.Engine;
+using Mio.Core.Memory;
+using Mio.Core.Initiative;
 using Mio.Core.Plugins;
 using Mio.Core.Storage;
 
@@ -115,7 +117,25 @@ internal sealed class ChannelLifetime(PluginHost plugins, TrayTickets tickets, S
 	}
 }
 
-internal sealed class EngineControlService(IAgentEngine engine, ChatOrchestrator chat) : IEngineControl {
+internal sealed class BackgroundLoops(MemoryConsolidator memory, InitiativeScheduler initiative, TimeProvider clock, ILogger<BackgroundLoops> log) : BackgroundService {
+	protected override Task ExecuteAsync(CancellationToken stopping_token) {
+		return Task.WhenAll(LoopAsync(memory.TickAsync, stopping_token), LoopAsync(initiative.TickAsync, stopping_token));
+	}
+
+	private async Task LoopAsync(Func<CancellationToken, Task> tick, CancellationToken token) {
+		using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5), clock);
+		while (await timer.WaitForNextTickAsync(token)) {
+			try {
+				await tick(token);
+			}
+			catch (Exception error) when (!token.IsCancellationRequested) {
+				log.LogError(error, "后台任务 {TaskName} 执行失败", tick.Method.DeclaringType?.Name);
+			}
+		}
+	}
+}
+
+internal sealed class EngineControlService(IAgentEngine engine, ChatOrchestrator chat, MemoryConsolidator memory, InitiativeScheduler initiative) : IEngineControl {
 	public bool Ready => engine.Ready;
 
 	private static DomainError Unavailable() {
@@ -123,11 +143,11 @@ internal sealed class EngineControlService(IAgentEngine engine, ChatOrchestrator
 	}
 
 	public Task<ConsolidationResult> ConsolidateAsync(bool force, CancellationToken cancellation_token) {
-		throw Unavailable();
+		return Ready ? memory.ConsolidateNowAsync(force, cancellation_token) : throw Unavailable();
 	}
 
 	public Task<InitiativeResult> TriggerAsync(CancellationToken cancellation_token) {
-		throw Unavailable();
+		return Ready ? initiative.TriggerNowAsync(cancellation_token) : throw Unavailable();
 	}
 
 	public Task RestartAsync(CancellationToken cancellation_token) {

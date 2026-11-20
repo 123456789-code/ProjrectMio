@@ -37,17 +37,27 @@ internal static class Observatory {
 			JsonNode config = RuntimeConfig.Read(session)["memory"]!;
 			return new { Items = rows.Select(row => Episode(row, db.Clock, config)).ToArray() };
 		});
-		admin.MapPatch("/memory/episodes/{episode_id}", (string episode_id, JsonObject body, Database db, RuntimeConfig config) => Episode(ManagementApi.Patch(db, "memory_episodes", "episode_id", episode_id, body, "pinned", "disabled", "vivid_text", "hazy_text", "faint_text", "importance"), db.Clock, config.Read()["memory"]!));
+		admin.MapPatch("/memory/episodes/{episode_id}", async (string episode_id, JsonObject body, Database db, RuntimeConfig config, IAgentEngine engine) => {
+			JsonObject row = ManagementApi.Patch(db, "memory_episodes", "episode_id", episode_id, body, "pinned", "disabled", "vivid_text", "hazy_text", "faint_text", "importance");
+			if (body.Flag("disabled") == true) {
+				await engine.RotateScopeAsync(row.Required("audience_scope"), CancellationToken.None);
+			}
+			return Episode(row, db.Clock, config.Read()["memory"]!);
+		});
 		admin.MapPost("/memory/consolidate-now", (JsonObject? body, IEngineControl engine, CancellationToken token) => engine.ConsolidateAsync(body?.Flag("force") ?? false, token));
 		admin.MapGet("/memory/facts", (Database db, string? scope, bool? include_inactive) => {
 			using SqlSession session = db.Open();
 			return new { Items = session.Rows("SELECT * FROM memory_facts WHERE ($p0 IS NULL OR audience_scope=$p0) AND (state='active' OR $p1) ORDER BY updated_at DESC", scope, include_inactive ?? false) };
 		});
-		admin.MapPatch("/memory/facts/{fact_id}", (string fact_id, JsonObject body, Database db) => {
+		admin.MapPatch("/memory/facts/{fact_id}", async (string fact_id, JsonObject body, Database db, IAgentEngine engine) => {
 			if (body.Optional("state") is not (null or "active" or "disabled")) {
 				throw DomainError.Invalid("事实状态无效");
 			}
-			return ManagementApi.Patch(db, "memory_facts", "fact_id", fact_id, body, "body", "state");
+			JsonObject row = ManagementApi.Patch(db, "memory_facts", "fact_id", fact_id, body, "body", "state");
+			if (body.Optional("state") == "disabled") {
+				await engine.RotateScopeAsync(row.Required("audience_scope"), CancellationToken.None);
+			}
+			return row;
 		});
 		admin.MapGet("/persona", (Database db, MioConfiguration config) => {
 			using SqlSession session = db.Open();

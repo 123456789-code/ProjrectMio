@@ -68,15 +68,15 @@ public sealed class HostNativeToolProvider(Database db, RuntimeConfig config, Co
 			bool search = name == "history_search";
 			string? conversation = search ? arguments.Optional("conversation_id") : arguments.Required("conversation_id");
 			string sql = "SELECT '[历史档案]' AS source,message_id,conversation_id,sender_person_id,sender_display_name,content_text,created_at FROM messages WHERE isolation_scope_id=$p0 AND ($p1 IS NULL OR conversation_id=$p1) AND ($p2 IS NULL OR sender_person_id=$p2) AND ($p3 IS NULL OR rowid<(SELECT rowid FROM messages WHERE message_id=$p3 AND conversation_id=$p1))";
-			string fts = search ? " AND rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH $p5)" : "";
+			string fts = search ? " AND (rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH $p5) OR instr(content_text,$p6)>0)" : "";
 			object?[] values = [turn.Scope, conversation, arguments.Optional("person_id"), arguments.Optional("before_message_id"), limit];
-			List<JsonObject> rows = session.Rows(sql + fts + " ORDER BY rowid DESC LIMIT $p4", search ? [.. values, "\"" + arguments.Required("query").Replace("\"", "\"\"") + "\""] : values);
+			List<JsonObject> rows = session.Rows(sql + fts + " ORDER BY rowid DESC LIMIT $p4", search ? [.. values, "\"" + arguments.Required("query").Replace("\"", "\"\"") + "\"", query] : values);
 			rows.Reverse();
 			return new JsonArray([.. rows]);
 		case "memory_recall":
 			return builder.Memories(turn.Scope, query, limit, limit, true);
 		case "fact_commit":
-			JsonObject fact = db.Write(writer => CommitFact(writer, turn.Scope, arguments));
+			JsonObject fact = db.Write(writer => CommitFact(db, writer, turn.Scope, arguments));
 			if (action is "disable" or "supersede") {
 				await turn.Engine.RotateScopeAsync(turn.Scope, cancellation_token);
 			}
@@ -144,7 +144,7 @@ public sealed class HostNativeToolProvider(Database db, RuntimeConfig config, Co
 		return Database.Format(DateTimeOffset.Parse(value, CultureInfo.InvariantCulture));
 	}
 
-	private JsonObject CommitFact(SqlSession session, string scope, JsonObject args) {
+	internal static JsonObject CommitFact(Database db, SqlSession session, string scope, JsonObject args) {
 		string action = args.Required("action");
 		string id = args.Optional("fact_id") ?? Database.Id();
 		JsonObject? previous = session.One("SELECT * FROM memory_facts WHERE fact_id=$p0 AND audience_scope=$p1", id, scope);
@@ -223,7 +223,7 @@ public sealed class HostNativeToolProvider(Database db, RuntimeConfig config, Co
 				if (channel is not null) {
 					selected = channel == instance || channel == type;
 				}
-				else if (recipient is null) {
+				else if (recipient is null && turn.SourceChannelOverride is null) {
 					selected = (string?)incoming?["source_channel"] == type && (string?)incoming?["channel_instance_id"] == instance;
 					if (selected && conversation.Optional("external_conversation_id") is null) {
 						selected = (string?)incoming?["sender_external_id"] == route.Optional("target_address");

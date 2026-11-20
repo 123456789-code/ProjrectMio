@@ -11,6 +11,8 @@ using Microsoft.Extensions.FileProviders;
 using Mio.Core;
 using Mio.Core.Chat;
 using Mio.Core.Tools;
+using Mio.Core.Memory;
+using Mio.Core.Initiative;
 using Mio.Core.Domain;
 using Mio.Core.Engine;
 using Mio.Core.Plugins;
@@ -47,6 +49,8 @@ public partial class Program {
 		builder.Services.AddSingleton<HttpClient>();
 		builder.Services.AddSingleton<ContextBuilder>();
 		builder.Services.AddSingleton<ChatOrchestrator>();
+		builder.Services.AddSingleton<MemoryConsolidator>();
+		builder.Services.AddSingleton<InitiativeScheduler>();
 		builder.Services.AddSingleton<IRealtimeSink>(services => services.GetRequiredService<SocketHub>());
 		builder.Services.AddSingleton<IToolProvider, HostNativeToolProvider>();
 		builder.Services.AddSingleton<IToolProvider, TerritoryToolProvider>();
@@ -68,6 +72,7 @@ public partial class Program {
 		builder.Services.AddSingleton<HostLog>();
 		builder.Services.AddSingleton<ILoggerProvider>(services => services.GetRequiredService<HostLog>());
 		builder.Services.AddHostedService<ChannelLifetime>();
+		builder.Services.AddHostedService<BackgroundLoops>();
 		builder.Services.AddDataProtection().SetApplicationName("ProjectMio");
 		builder.Services.AddOptions<Microsoft.AspNetCore.DataProtection.KeyManagement.KeyManagementOptions>().Configure<Database>((options, db) => options.XmlRepository = new KeyRepository(db));
 		builder.Services.ConfigureHttpJsonOptions(options => options.SerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower);

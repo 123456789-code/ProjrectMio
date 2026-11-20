@@ -20,13 +20,19 @@ public sealed class ChatOrchestrator(Database db, RuntimeConfig config, QuotaSer
 		public Task Worker { get; set; } = Task.CompletedTask;
 		public Dictionary<string, JsonArray> Receipts { get; } = [];
 	}
+	private sealed class ScopeTurn {
+		public SemaphoreSlim Gate { get; } = new(1);
+		public int Users { get; set; }
+	}
+
+	private readonly Dictionary<string, ScopeTurn> ScopeTurns = [];
 	private readonly Lock Sync = new();
 	private readonly Dictionary<string, Lane> Lanes = [];
 	private readonly CancellationTokenSource Shutdown = new();
 	public string Stage {
 		get {
 			lock (Sync) {
-				return !engine.Ready ? "offline" : Lanes.Values.FirstOrDefault(lane => lane.Active is not null)?.State ?? "idle";
+				return !engine.Ready ? "offline" : Lanes.Values.FirstOrDefault(lane => lane.Active is not null)?.State ?? (ScopeTurns.Count > 0 ? "thinking" : "idle");
 			}
 		}
 	}
@@ -120,7 +126,8 @@ public sealed class ChatOrchestrator(Database db, RuntimeConfig config, QuotaSer
 				continue;
 			}
 			try {
-				JsonArray sent = await RunAsync(conversation, batch, receipts, active.Token);
+				TurnContext completed = await RunAsync(conversation, batch, receipts, active.Token);
+				JsonArray sent = completed.Sent;
 				lock (Sync) {
 					if (active.IsCancellationRequested) {
 						foreach (JsonNode? receipt in sent) {
@@ -144,15 +151,54 @@ public sealed class ChatOrchestrator(Database db, RuntimeConfig config, QuotaSer
 		return (string?)message["sender_person_id"] ?? message["source_channel"] + ":" + message["channel_instance_id"] + ":" + message["sender_external_id"];
 	}
 
-	private async Task<JsonArray> RunAsync(string conversation_id, JsonArray batch, JsonArray receipts, CancellationToken token) {
+	public Task<TurnContext> RunScheduledAsync(string conversation_id, string kind, string source, JsonObject details, CancellationToken token) {
+		JsonObject wake = new() {
+			["source_channel"] = source, ["sender_display_name"] = "调度器", ["content_text"] = details.ToJsonString(TurnRequest.PromptJson)
+		};
+		return RunAsync(conversation_id, [wake], [], token, kind, source);
+	}
+
+	private async Task<TurnContext> RunAsync(string conversation_id, JsonArray batch, JsonArray receipts, CancellationToken token, string kind = "chat", string? source = null) {
 		using SqlSession session = db.Open();
 		JsonObject conversation = session.One("SELECT * FROM conversations WHERE conversation_id=$p0", conversation_id)!;
-		var turn = new TurnContext(Database.Id(), conversation, batch, plugins, engine, sink);
+		var turn = new TurnContext(Database.Id(), conversation, batch, plugins, engine, sink) { SourceChannelOverride = source };
+		ScopeTurn entry;
+		lock (Sync) {
+			if (!ScopeTurns.TryGetValue(turn.Scope, out ScopeTurn? existing)) {
+				ScopeTurns[turn.Scope] = existing = new();
+			}
+			entry = existing;
+			entry.Users++;
+		}
+		try {
+			await entry.Gate.WaitAsync(source is null ? CancellationToken.None : token);
+			try {
+				return await ExecuteAsync(session, turn, receipts, kind, token);
+			}
+			finally {
+				entry.Gate.Release();
+			}
+		}
+		finally {
+			lock (Sync) {
+				if (--entry.Users == 0) {
+					ScopeTurns.Remove(turn.Scope);
+					entry.Gate.Dispose();
+				}
+			}
+		}
+	}
+
+	private async Task<TurnContext> ExecuteAsync(SqlSession session, TurnContext turn, JsonArray receipts, string kind, CancellationToken token) {
+		string conversation_id = turn.ConversationId;
+		JsonArray batch = turn.Messages;
 		ToolDefinition[] tools = [.. plugins.Tools().Where(tool => tool.Enabled)];
-		session.Execute("INSERT INTO turn_traces(trace_id,conversation_id,isolation_scope_id,trigger_kind,started_at,engine_name,model_input_json,injected_memories_json,mounted_tools_json) VALUES($p0,$p1,$p2,'chat',$p3,$p4,'{}','[]',$p5)", turn.TraceId, conversation_id, turn.Scope, db.Now, engine.Name, JsonSerializer.Serialize(tools.Select(tool => tool.Name)));
+		session.Execute("INSERT INTO turn_traces(trace_id,conversation_id,isolation_scope_id,trigger_kind,started_at,engine_name,model_input_json,injected_memories_json,mounted_tools_json) VALUES($p0,$p1,$p2,$p6,$p3,$p4,'{}','[]',$p5)", turn.TraceId, conversation_id, turn.Scope, db.Now, engine.Name, JsonSerializer.Serialize(tools.Select(tool => tool.Name)), kind);
 		void Status(string state, string detail = "") {
 			lock (Sync) {
-				Lanes[turn.Scope].State = state;
+				if (kind == "chat") {
+					Lanes[turn.Scope].State = state;
+				}
 			}
 			sink.ConversationEvent("mio.status", conversation_id, new { ConversationId = conversation_id, State = state, Detail = detail, turn.TraceId });
 		}
@@ -188,9 +234,9 @@ public sealed class ChatOrchestrator(Database db, RuntimeConfig config, QuotaSer
 		string? failure = null;
 		try {
 			string identity = Speaker(batch[^1]!);
-			if (!quotas.TryRecord("chat", conversation_id: conversation_id, speaker_id: identity)) {
+			if (kind == "chat" && !quotas.TryRecord("chat", conversation_id: conversation_id, speaker_id: identity)) {
 				stop = "quota_exceeded";
-				return turn.Sent;
+				return turn;
 			}
 			Status("thinking");
 			var request = new TurnRequest {
@@ -232,7 +278,7 @@ public sealed class ChatOrchestrator(Database db, RuntimeConfig config, QuotaSer
 			}
 			TurnContext.Ambient.Value = null;
 			session.Execute("UPDATE turn_traces SET completed_at=$p1,tool_calls_json=$p2,output_messages_json=$p3,stop_reason=$p4,error_message=$p5 WHERE trace_id=$p0", turn.TraceId, db.Now, turn.Calls, JsonSerializer.Serialize(turn.Sent.Select(receipt => (string?)receipt?["text"])), stop, failure);
-			foreach (JsonNode? item in batch) {
+			foreach (JsonNode? item in batch.Where(item => item?["message_id"] is not null)) {
 				string status = failure is null && stop != "quota_exceeded" ? "sent" : "failed";
 				session.Execute("UPDATE messages SET trace_id=$p1,status=$p2 WHERE message_id=$p0", item!["message_id"], turn.TraceId, status);
 				sink.ConversationEvent("message.updated", conversation_id, new { ConversationId = conversation_id, MessageId = item["message_id"], Status = status, Deliveries = Array.Empty<object>() });
@@ -240,6 +286,6 @@ public sealed class ChatOrchestrator(Database db, RuntimeConfig config, QuotaSer
 			sink.ConversationEvent("mio.stream_chunk", conversation_id, new { ConversationId = conversation_id, turn.TraceId, Chunk = "", Done = true });
 			Status("idle");
 		}
-		return turn.Sent;
+		return turn;
 	}
 }

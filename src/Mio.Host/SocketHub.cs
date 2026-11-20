@@ -26,7 +26,7 @@ internal sealed class SocketHub(Database db, ApprovalService approvals, IHostApp
 		approvals.Changed -= AdminEvent;
 	}
 
-	private void AdminEvent(string name, object data) {
+	public void AdminEvent(string name, object data) {
 		Publish(name, data, user => user.IsInRole("owner") || user.IsInRole("root"));
 	}
 
