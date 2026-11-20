@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#3b5bdb">
+<title>御坂澪 · ProjectMio</title>
+<link rel="icon" href="/assets/mio-avatar.jpg">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<!-- 图标集：延续 Opus 的 24×24 线宽 1.9 海洋水手风格 -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+ <defs>
+  <symbol id="i-whale" viewBox="0 0 64 64"><path fill="currentColor" d="M6 35c0-11.6 10.7-20 24.5-20 11.3 0 19.7 6 22 14.2 2.3-3.4 5.3-6.2 9-7.4-.8 4.6-2.7 8.6-5.6 11.6.4 10.2-9.6 17.6-25.9 17.6C15.3 51 6 45.2 6 35z"/><circle cx="21" cy="31.5" r="2.8" fill="#fff"/><path d="M13 40.5c7 4.4 17.6 5.2 28.5 1.6" fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round"/><path d="M30 15c-1.6-3.8-.4-7.2 2.6-9M30 15c2-3 5.4-4 8.6-3" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></symbol>
+  <symbol id="i-fish" viewBox="0 0 24 24"><path fill="currentColor" d="M2.5 12c2.6-3.9 6.3-5.8 10.2-5.8 3 0 5.3 1.6 7 3.6l2.3-2.1v8.6l-2.3-2.1c-1.7 2-4 3.6-7 3.6-3.9 0-7.6-1.9-10.2-5.8z"/><circle cx="8" cy="11" r="1.2" fill="#fff"/></symbol>
+  <symbol id="i-chat" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M4 5.5h16a1.5 1.5 0 0 1 1.5 1.5v9a1.5 1.5 0 0 1-1.5 1.5H10l-4.5 3.5V17.5H4A1.5 1.5 0 0 1 2.5 16V7A1.5 1.5 0 0 1 4 5.5zM7.5 11.5h.01M12 11.5h.01M16.5 11.5h.01"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12s-3.5 6.5-9.5 6.5S2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></g></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M12 3l7.5 3v5.5c0 4.6-3.2 8.2-7.5 9.5-4.3-1.3-7.5-4.9-7.5-9.5V6L12 3zM9.2 12.2l2 2 3.8-4.2"/></symbol>
+  <symbol id="i-spark" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M12 3l2 6 6 2-6 2-2 6-2-6-6-2 6-2 2-6z"/></symbol>
+  <symbol id="i-book" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v16.5H6.5A2.5 2.5 0 0 0 4 22V5.5z"/><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/></g></symbol>
+  <symbol id="i-pulse" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M2.5 12h4l2.5-6 4 12 2.5-6h6"/></symbol>
+  <symbol id="i-gauge" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M4.2 17.5a9 9 0 1 1 15.6 0M12 13l4-4.5M12 13.5a1 1 0 1 0 0-.01"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></g></symbol>
+  <symbol id="i-users" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.6-3.6 3.2-5.5 6.5-5.5s5.9 1.9 6.5 5.5M16 4.8a3.5 3.5 0 0 1 0 6.4M18.5 14.8c1.7.7 2.7 2.4 3 5.2"/></g></symbol>
+  <symbol id="i-logout" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></symbol>
+  <symbol id="i-clip" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M21 11.5l-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6l7.9-7.9"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path fill="currentColor" d="M3.4 20.4l17.5-7.5a1 1 0 0 0 0-1.8L3.4 3.6a.9.9 0 0 0-1.2 1.1L4.5 11 14 12l-9.5 1-2.3 6.3a.9.9 0 0 0 1.2 1.1z"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" d="M6 6l12 12M18 6L6 18"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"><path d="M14 2.5H6.5a2 2 0 0 0-2 2v15a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V8z"/><path d="M14 2.5V8h5.5"/></g></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M20.5 11A8.5 8.5 0 0 0 5 6.5L3.5 8M3.5 3.5V8H8M3.5 13A8.5 8.5 0 0 0 19 17.5l1.5-1.5M20.5 20.5V16H16"/></symbol>
+  <symbol id="i-power" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" d="M12 3v8M6.3 6.6a8 8 0 1 0 11.4 0"/></symbol>
+  <symbol id="i-server" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="3" y="3.5" width="18" height="7" rx="2"/><rect x="3" y="13.5" width="18" height="7" rx="2"/><path d="M7 7h.01M7 17h.01"/></g></symbol>
+  <symbol id="i-cpu" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="5" y="5" width="14" height="14" rx="2.5"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></g></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></g></symbol>
+  <symbol id="i-plug" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M9 2.5v5M15 2.5v5M6 7.5h12v3a6 6 0 0 1-12 0zM12 16.5v5"/></symbol>
+  <symbol id="i-bell" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M18 8.5a6 6 0 0 0-12 0c0 7-3 8.5-3 8.5h18s-3-1.5-3-8.5M13.7 20.5a2 2 0 0 1-3.4 0"/></symbol>
+  <symbol id="i-db" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9"><ellipse cx="12" cy="5.5" rx="8" ry="3"/><path d="M4 5.5v13c0 1.7 3.6 3 8 3s8-1.3 8-3v-13M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></g></symbol>
+  <symbol id="i-terminal" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="19" height="17" rx="2.5"/><path d="M7 9l3 3-3 3M12.5 15h4.5"/></g></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5M12 16.5h.01"/></g></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M4.5 12.5l5 5 10-11"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M10 14a4.5 4.5 0 0 0 6.4 0l3-3a4.5 4.5 0 0 0-6.4-6.4l-1 1M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1-1"/></symbol>
+  <symbol id="i-key" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="4.5"/><path d="M10.7 12.3L20.5 2.5M16 7l3 3M18.5 4.5l2 2"/></g></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M6 9l6 6 6-6"/></symbol>
+ </defs>
+</svg>
+
+<!-- 背景装饰：气泡与海浪 -->
+<div class="ocean" aria-hidden="true">
+ <i class="bubble-deco b1"></i><i class="bubble-deco b2"></i><i class="bubble-deco b3"></i><i class="bubble-deco b4"></i><i class="bubble-deco b5"></i>
+ <svg class="waves" viewBox="0 0 1440 200" preserveAspectRatio="none"><path class="w1" d="M0 120c120-30 240-40 360-14s240 50 360 24 240-70 360-60 240 50 360 40v90H0z"/><path class="w2" d="M0 150c140-24 260-10 380 6s260 30 380 6 240-50 360-40 220 30 320 24v54H0z"/></svg>
+</div>
+
+<!-- 全局审批浮窗 -->
+<div id="approvalToast" class="approval-toast" hidden></div>
+
+<!-- 载入画面 -->
+<div id="boot" class="boot"><svg class="boot-fish"><use href="#i-whale"/></svg><p>正在连接 ProjectMio 宿主…</p></div>
+
+<!-- 登录页 -->
+<section id="login" class="login" hidden>
+ <div class="login-card">
+  <div class="login-art"><img src="/assets/mio-full.jpg" alt="御坂澪立绘"></div>
+  <form id="loginForm" class="login-form" autocomplete="on">
+   <div class="brand big">
+    <svg class="brand-mark"><use href="#i-whale"/></svg>
+    <div><b>御坂澪</b><span class="ruby">みさか みお<br>Misaka Mio · ProjectMio</span></div>
+   </div>
+   <p class="login-quote">「我想多认识一点这个世界。也想做出一些属于我的东西。」</p>
+   <label class="field"><span>账号</span><input id="account" autocomplete="username" required placeholder="输入账号"></label>
+   <label class="field"><span>密码</span><input id="password" type="password" autocomplete="current-password" required placeholder="输入密码"></label>
+   <button class="btn primary block" id="loginBtn">登录工作台</button>
+   <p id="loginError" class="form-error" role="alert"></p>
+   <p class="login-tip">从 Windows 托盘双击打开 WebUI 时会自动登录。</p>
+  </form>
+ </div>
+</section>
+
+<!-- 主界面 -->
+<div id="app" class="app" hidden>
+ <aside class="sidebar">
+  <div class="brand">
+   <svg class="brand-mark"><use href="#i-whale"/></svg>
+   <div><b>御坂澪</b><span class="ruby">みさか みお · ProjectMio</span></div>
+  </div>
+  <nav id="nav" class="nav" aria-label="主导航"></nav>
+  <div id="convDock" class="conv-dock" hidden>
+   <div class="conv-dock-title">会话视图</div>
+   <div id="convList" class="conv-list"></div>
+  </div>
+  <div class="me-card">
+   <img class="me-avatar" src="/assets/mio-avatar.jpg" alt="">
+   <div class="me-info"><b id="meName">—</b><small id="meRole">—</small></div>
+   <button class="icon-btn" id="logout" title="退出 / 切换账号" aria-label="退出登录"><svg><use href="#i-logout"/></svg></button>
+  </div>
+ </aside>
+
+ <main class="stage">
+  <!-- 对话 -->
+  <section class="view view-chat" data-view="chat" aria-label="对话">
+   <header class="chat-head">
+    <div class="avatar-wrap"><img src="/assets/mio-avatar.jpg" alt="澪的头像" class="avatar lg"><i id="presence" class="presence"></i></div>
+    <div class="chat-title">
+     <h1><span id="chatName">御坂澪</span> <small id="chatKind">统一主线流</small></h1>
+     <p id="chatState">正在连接实时通道…</p>
+    </div>
+    <div class="chat-head-actions">
+     <button class="icon-btn mobile-only" id="logoutMobile" title="退出登录" aria-label="退出登录"><svg><use href="#i-logout"/></svg></button>
+    </div>
+   </header>
+   <div class="thread-wrap">
+    <div id="thread" class="thread" role="log" aria-live="polite"></div>
+    <button id="toBottom" class="to-bottom" hidden title="回到最新"><svg><use href="#i-down"/></svg></button>
+   </div>
+   <form id="composer" class="composer">
+    <div id="dropHint" class="drop-hint"><svg><use href="#i-fish"/></svg>松开即可添加图片或文件</div>
+    <div id="previews" class="previews"></div>
+    <div class="composer-row">
+     <input type="file" multiple hidden id="picker">
+     <button type="button" class="icon-btn" id="attach" title="添加文件（最多 8 个，合计 20 MiB）" aria-label="添加文件"><svg><use href="#i-clip"/></svg></button>
+     <textarea id="input" rows="1" aria-label="给澪的消息" maxlength="20000" placeholder="给澪写消息，也可以粘贴或拖入图片与文件…"></textarea>
+     <button class="send" id="send" disabled aria-label="发送" title="发送"><svg><use href="#i-send"/></svg></button>
+    </div>
+    <div class="composer-foot"><span id="hint" role="status">Enter 发送 · Shift + Enter 换行</span><span id="counter"></span></div>
+   </form>
+  </section>
+
+  <!-- 透明观测台 -->
+  <section class="view view-page" data-view="observatory" hidden>
+   <header class="page-head">
+    <div><h1>透明观测台</h1><p>查看每一轮送入模型的真实输入、记忆衰减清晰度、人格演化与自主活动</p></div>
+    <div class="seg" id="obsSeg" role="radiogroup">
+     <button type="button" data-v="traces" aria-checked="true">回合透视</button>
+     <button type="button" data-v="memory">记忆与遗忘</button>
+     <button type="button" data-v="persona">人格演化</button>
+     <button type="button" data-v="initiative">自主与 POI</button>
+    </div>
+   </header>
+   <div id="obsBody"></div>
+  </section>
+
+  <!-- 审批中心 -->
+  <section class="view view-page" data-view="approvals" hidden>
+   <header class="page-head">
+    <div><h1>权限审批中心</h1><p>仅限管理员在 WebUI 批准领地外操作，严禁通过 QQ 批准</p></div>
+    <button class="btn ghost" id="refreshApprovals"><svg><use href="#i-refresh"/></svg>刷新</button>
+   </header>
+   <article class="card">
+    <div class="card-head">
+     <h2 class="pill"><svg><use href="#i-shield"/></svg>限时自动批准窗口</h2>
+     <span id="awBadge" class="tag mute">未开启</span>
+    </div>
+    <p id="awDesc" class="note" style="margin-bottom:14px">开启后可在指定时间内自动放行匹配范围的操作，倒计时结束自动关闭，随时可一键急停。</p>
+    <div class="grid-2" style="margin-bottom:12px">
+     <div class="field">
+      <span>自动批准范围</span>
+      <div class="seg" id="awScope" role="radiogroup">
+       <button type="button" data-v="territory_external_readonly" aria-checked="true">仅领地外只读</button>
+       <button type="button" data-v="all_tools">全部工具（高权）</button>
+      </div>
+     </div>
+     <div class="field">
+      <span>持续时长</span>
+      <div class="seg" id="awDuration" role="radiogroup">
+       <button type="button" data-v="15">15 分钟</button>
+       <button type="button" data-v="60" aria-checked="true">1 小时</button>
+       <button type="button" data-v="120">2 小时</button>
+       <button type="button" data-v="240">4 小时</button>
+      </div>
+     </div>
+    </div>
+    <div class="form">
+     <label class="field"><span>开启说明（记入审计日志）</span><input id="awReason" value="管理员开启限时自动批准"></label>
+     <div class="form-actions">
+      <button class="btn danger" id="awRevoke" hidden>一键急停撤销</button>
+      <button class="btn primary" id="awOpen">开启限时窗口</button>
+     </div>
+    </div>
+   </article>
+   <article class="card">
+    <h2 class="pill"><svg><use href="#i-clock"/></svg>审批队列与审计记录</h2>
+    <div id="approvalsList" class="list"></div>
+   </article>
+  </section>
+
+  <!-- 系统、插件与热配置 -->
+  <section class="view view-page" data-view="system" hidden>
+   <header class="page-head">
+    <div><h1>运行状态与热配置</h1><p>独立通道插件、分类用量统计、热更新设置与运行日志</p></div>
+    <button class="btn ghost" id="refreshSystem"><svg><use href="#i-refresh"/></svg>刷新</button>
+   </header>
+   <div id="statCards" class="stat-grid"></div>
+   <div class="grid-2">
+    <article class="card"><h2 class="pill"><svg><use href="#i-gauge"/></svg>今日分类用量</h2><div id="usageBox"></div></article>
+    <article class="card"><h2 class="pill"><svg><use href="#i-plug"/></svg>独立通道插件</h2><div id="channelsBox" class="list"></div></article>
+   </div>
+   <div id="adminControls" hidden>
+    <div class="grid-2">
+     <article class="card">
+      <h2 class="pill"><svg><use href="#i-power"/></svg>运行控制</h2>
+      <div class="action-list">
+       <div class="action"><div><b>重启模型内核</b><small>重置当前运行中的 DSH / API 引擎会话</small></div><button class="btn" id="btnKernel">重启内核</button></div>
+       <div class="action"><div><b>优雅重启宿主</b><small>以退出码 75 通知托盘或系统服务自动拉起</small></div><button class="btn danger" id="btnHost">重启宿主</button></div>
+      </div>
+     </article>
+     <article class="card">
+      <h2 class="pill"><svg><use href="#i-send"/></svg>最近投递回执</h2>
+      <div id="deliveriesBox" class="list" style="max-height:220px"></div>
+     </article>
+    </div>
+    <article class="card">
+     <div class="card-head">
+      <h2 class="pill"><svg><use href="#i-gear"/></svg>热更新运行参数（保存即生效，无需重启宿主）</h2>
+     </div>
+     <form id="hotConfigForm" class="form">
+      <div id="hotConfigFields" class="option-grid"></div>
+      <div class="form-actions"><button class="btn primary" id="saveHotConfig">保存热配置</button></div>
+     </form>
+    </article>
+    <article class="card">
+     <div class="card-head">
+      <h2 class="pill"><svg><use href="#i-terminal"/></svg>宿主日志</h2>
+      <button class="btn ghost sm" id="reloadLogs"><svg><use href="#i-refresh"/></svg>刷新日志</button>
+     </div>
+     <pre id="logLines" class="log"></pre>
+    </article>
+   </div>
+  </section>
+
+  <!-- 账号与多入口绑定（仅 root） -->
+  <section class="view view-page" data-view="admin" hidden>
+   <header class="page-head">
+    <div><h1>账号与多入口管理</h1><p>管理独立 root、人物 UUID、角色额度与多通道绑定</p></div>
+    <button class="btn ghost" id="refreshAdmin"><svg><use href="#i-refresh"/></svg>刷新</button>
+   </header>
+   <article class="card"><h2 class="pill"><svg><use href="#i-users"/></svg>全部账号</h2><div id="adminAccounts" class="table-wrap"></div></article>
+   <div class="grid-2">
+    <article class="card">
+     <h2 class="pill"><svg><use href="#i-key"/></svg>新建账号</h2>
+     <form id="newAccForm" class="form">
+      <label class="field"><span>账号名</span><input id="naUser" required placeholder="用户名"></label>
+      <label class="field"><span>显示名</span><input id="naDisplay" placeholder="默认同账号名"></label>
+      <label class="field"><span>角色</span>
+       <div class="seg" id="naRole" role="radiogroup">
+        <button type="button" data-v="owner">owner</button>
+        <button type="button" data-v="trusted" aria-checked="true">trusted</button>
+        <button type="button" data-v="guest">guest</button>
+       </div>
+      </label>
+      <label class="field"><span>初始密码</span><input id="naPass" type="password" required minlength="10" placeholder="至少 10 个字符"></label>
+      <div class="form-actions"><button class="btn primary">创建账号</button></div>
+     </form>
+    </article>
+    <article class="card">
+     <h2 class="pill"><svg><use href="#i-link"/></svg>多入口通道绑定</h2>
+     <form id="newBindForm" class="form">
+      <label class="field"><span>人物</span><select id="nbPerson"></select></label>
+      <label class="field"><span>通道类型</span>
+       <div class="seg" id="nbType" role="radiogroup">
+        <button type="button" data-v="qq" aria-checked="true">qq</button>
+        <button type="button" data-v="telegram">telegram</button>
+       </div>
+      </label>
+      <label class="field"><span>通道实例 ID</span><input id="nbInstance" value="qq-main"></label>
+      <label class="field"><span>外部用户 ID</span><input id="nbExtId" required placeholder="例如 QQ 号"></label>
+      <div class="form-actions"><button class="btn primary">添加绑定</button></div>
+     </form>
+    </article>
+   </div>
+   <article class="card"><h2 class="pill"><svg><use href="#i-plug"/></svg>已登记绑定（支持软撤销，保留历史归属）</h2><div id="adminBindings" class="list"></div></article>
+  </section>
+ </main>
+</div>
+
+<!-- 确认对话框 -->
+<dialog id="confirm" class="dialog">
+ <form method="dialog">
+  <div class="dialog-icon"><svg><use href="#i-whale"/></svg></div>
+  <h3 id="confirmTitle"></h3>
+  <p id="confirmText"></p>
+  <div class="dialog-actions"><button class="btn ghost" value="cancel">取消</button><button class="btn primary" value="ok" id="confirmOk">确定</button></div>
+ </form>
+</dialog>
+
+<!-- 详情/透视弹窗 -->
+<dialog id="detailDialog" class="dialog wide">
+ <h3 id="detailTitle">详情</h3>
+ <div id="detailBody"></div>
+ <div class="dialog-actions"><button class="btn primary" id="detailClose">关闭</button></div>
+</dialog>
+
+<!-- 图片预览灯箱 -->
+<dialog id="lightbox" class="lightbox"><form method="dialog"><button class="icon-btn" aria-label="关闭"><svg><use href="#i-x"/></svg></button></form><img alt=""></dialog>
+<div id="toasts" class="toasts" aria-live="polite"></div>
+
+<script src="/vendor/markdown-it/markdown-it.min.js"></script>
+<script src="/vendor/katex/katex.min.js"></script>
+<script src="/markdown.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

@@ -47,6 +47,48 @@ internal sealed class TrayApplication : ApplicationContext {
 		StartChild();
 		Icon.Visible = true;
 		Monitor.Start();
+		_ = AutoOpenOnStartAsync();
+	}
+
+	private async Task AutoOpenOnStartAsync() {
+		string secret = Path.Combine(State, "tray.secret");
+		DateTime deadline = DateTime.UtcNow.AddSeconds(15);
+		while (DateTime.UtcNow < deadline && Child is { HasExited: false }) {
+			try {
+				if (File.Exists(secret)) {
+					using HttpResponseMessage probe = await Client.GetAsync("/api/auth/bootstrap-status");
+					if (probe.IsSuccessStatusCode) {
+						await OpenAsync();
+						return;
+					}
+				}
+			}
+			catch {
+				// Host is still starting up.
+			}
+			await Task.Delay(350);
+		}
+	}
+
+	internal static async Task OpenBrowserAsync(string state, int port) {
+		using var client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}"), Timeout = TimeSpan.FromSeconds(5) };
+		string secret = Path.Combine(state, "tray.secret");
+		if (File.Exists(secret)) {
+			try {
+				using var request = new HttpRequestMessage(HttpMethod.Post, "/api/auth/tray-ticket");
+				request.Headers.Add("X-Mio-Tray-Secret", (await File.ReadAllTextAsync(secret)).Trim());
+				using HttpResponseMessage response = await client.SendAsync(request);
+				if (response.IsSuccessStatusCode) {
+					JsonObject ticket = (await response.Content.ReadFromJsonAsync<JsonObject>())!;
+					Open(ticket["login_url"]!.ToString());
+					return;
+				}
+			}
+			catch {
+				// Fallback to opening base URL directly.
+			}
+		}
+		Open($"http://127.0.0.1:{port}/");
 	}
 
 	private async Task UiAsync(Func<Task> action) {

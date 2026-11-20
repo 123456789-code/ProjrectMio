@@ -15,9 +15,13 @@ internal static class Program {
 			string state = Path.TrimEndingDirectorySeparator(Path.GetFullPath(settings.StateDirectory, directory));
 			string key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(state.ToUpperInvariant())));
 			using var mutex = new Mutex(true, "Mio.Tray." + key, out bool first);
+			int port = new Uri(settings.ListenUrl).Port;
 			if (first) {
-				using var tray = new TrayApplication(path, state, new Uri(settings.ListenUrl).Port);
+				using var tray = new TrayApplication(path, state, port);
 				Application.Run(tray);
+			}
+			else {
+				TrayApplication.OpenBrowserAsync(state, port).GetAwaiter().GetResult();
 			}
 		}
 		catch (Exception error) {

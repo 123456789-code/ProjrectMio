@@ -25,3 +25,4 @@ web/.vite/
 # OS
 .DS_Store
 Thumbs.db
+*.lnk
