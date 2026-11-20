@@ -2050,12 +2050,19 @@
     } else {
       for (const c of channels) {
         const ok = c.state === 'connected';
+        const urlMatch = String(c.detail || '').match(/https:\/\/[^\s]+/i);
         const row = h('div', { class: 'row' },
           h('div', { class: 'row-main' },
             h('b', null, c.display_name || c.channel_id),
             h('small', null, c.last_error || c.detail || c.state || '—')
           ),
           h('div', { class: 'row-end' },
+            urlMatch ? h('a', {
+              class: 'btn ghost sm',
+              href: urlMatch[0],
+              target: '_blank',
+              rel: 'noopener noreferrer'
+            }, '打开公网') : null,
             h('span', { class: `tag ${ok ? 'ok' : c.enabled ? 'warn' : 'mute'}` }, c.state || (c.enabled ? '已启用' : '已停用')),
             isAdmin() ? h('button', {
               type: 'button',

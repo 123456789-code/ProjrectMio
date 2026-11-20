@@ -1,0 +1,366 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json.Nodes;
+using Mio.Core.Domain;
+using Mio.Core.Plugins;
+using Mio.Core.Storage;
+
+namespace Mio.Channels.Telegram;
+
+public sealed class TelegramChannelPlugin : IChannelPlugin, IToolProvider {
+	public string ChannelId => "tg-main";
+	public string ChannelType => "telegram";
+	public string DisplayName => "Telegram Bot";
+	public string Name => "telegram";
+
+	private readonly Lock Sync = new();
+	private CancellationTokenSource? Lifetime;
+	private CancellationTokenSource? SessionCancel;
+	private Task Worker = Task.CompletedTask;
+	private volatile ChannelStatus Status = new("offline", "");
+	private volatile BotSession? ActiveSession;
+	private volatile string? BlobRoot;
+
+	private sealed class BotSession(HttpClient http, string api_base, string token, string username) : IDisposable {
+		internal HttpClient Http { get; } = http;
+		internal string ApiBase { get; } = api_base.TrimEnd('/');
+		internal string Token { get; } = token;
+		internal string Username { get; } = username;
+
+		internal async Task<JsonObject> CallJsonAsync(string method, JsonObject parameters, CancellationToken ct) {
+			string url = $"{ApiBase}/bot{Token}/{method}";
+			using var content = new StringContent(parameters.ToJsonString(), Encoding.UTF8, "application/json");
+			using HttpResponseMessage response = await Http.PostAsync(url, content, ct);
+			string text = await response.Content.ReadAsStringAsync(ct);
+			JsonObject parsed = JsonNode.Parse(text)?.AsObject() ?? throw new InvalidDataException("Telegram 响应格式无效");
+			if (parsed["ok"]?.GetValue<bool>() != true) {
+				string description = parsed["description"]?.ToString() ?? $"HTTP {(int)response.StatusCode}";
+				throw new IOException("Telegram API 错误：" + description);
+			}
+			return parsed;
+		}
+
+		internal async Task<JsonObject> CallMultipartAsync(string method, MultipartFormDataContent form, CancellationToken ct) {
+			string url = $"{ApiBase}/bot{Token}/{method}";
+			using HttpResponseMessage response = await Http.PostAsync(url, form, ct);
+			string text = await response.Content.ReadAsStringAsync(ct);
+			JsonObject parsed = JsonNode.Parse(text)?.AsObject() ?? throw new InvalidDataException("Telegram 响应格式无效");
+			if (parsed["ok"]?.GetValue<bool>() != true) {
+				string description = parsed["description"]?.ToString() ?? $"HTTP {(int)response.StatusCode}";
+				throw new IOException("Telegram API 错误：" + description);
+			}
+			return parsed;
+		}
+
+		public void Dispose() {
+			Http.Dispose();
+		}
+	}
+
+	private static string? Field(JsonObject? node, string key) {
+		return node?.FirstOrDefault(pair => pair.Key.Equals(key, StringComparison.OrdinalIgnoreCase)).Value?.ToString();
+	}
+
+	private static string? ResolveToken(JsonObject settings) {
+		string? env = Field(settings, "TokenEnv");
+		if (!string.IsNullOrWhiteSpace(env)) {
+			string? from_env = Environment.GetEnvironmentVariable(env);
+			if (!string.IsNullOrWhiteSpace(from_env)) {
+				return from_env.Trim();
+			}
+		}
+		string? file = Field(settings, "TokenFile");
+		if (!string.IsNullOrWhiteSpace(file)) {
+			string path = Path.GetFullPath(file);
+			if (File.Exists(path)) {
+				string text = File.ReadAllText(path).Trim();
+				if (!string.IsNullOrWhiteSpace(text)) {
+					return text;
+				}
+			}
+		}
+		return null;
+	}
+
+	private static HttpClient BuildClient(string? proxy_url) {
+		var handler = new SocketsHttpHandler {
+			PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+			ConnectTimeout = TimeSpan.FromSeconds(15)
+		};
+		if (!string.IsNullOrWhiteSpace(proxy_url)) {
+			handler.Proxy = new WebProxy(proxy_url.Trim());
+			handler.UseProxy = true;
+		}
+		return new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(60) };
+	}
+
+	public Task StartAsync(ChannelContext context, CancellationToken cancellation_token) {
+		cancellation_token.ThrowIfCancellationRequested();
+		BlobRoot = Path.Combine(context.Database.DirectoryPath, "attachments");
+		lock (Sync) {
+			if (Lifetime is null) {
+				Lifetime = new();
+				Status = new("reconnecting", "正在连接 Telegram Bot");
+				Worker = RunAsync(context, Lifetime.Token);
+			}
+		}
+		return Task.CompletedTask;
+	}
+
+	private async Task RunAsync(ChannelContext context, CancellationToken token) {
+		long offset = 0;
+		int backoff = 2;
+		while (!token.IsCancellationRequested) {
+			using var loop_cancel = CancellationTokenSource.CreateLinkedTokenSource(token);
+			lock (Sync) {
+				SessionCancel = loop_cancel;
+			}
+			BotSession? session = null;
+			try {
+				JsonObject settings = context.Settings.FirstOrDefault(pair => pair.Key.Equals("Telegram", StringComparison.OrdinalIgnoreCase)).Value?.AsObject()
+					?? throw new InvalidDataException("缺少 Channels.Telegram 配置节");
+				string bot_token = ResolveToken(settings)
+					?? throw new InvalidDataException("未找到 Telegram Bot Token（请配置环境变量或 TokenFile）");
+				string api_base = Field(settings, "ApiBaseUrl") is { Length: > 0 } custom ? custom : "https://api.telegram.org";
+				string? proxy_url = Field(settings, "ProxyUrl");
+				int poll_timeout = int.TryParse(Field(settings, "PollTimeoutSeconds"), out int pt) ? Math.Clamp(pt, 5, 50) : 25;
+
+				HttpClient http = BuildClient(proxy_url);
+				session = new BotSession(http, api_base, bot_token, "");
+				JsonObject me = await session.CallJsonAsync("getMe", new JsonObject(), loop_cancel.Token);
+				string username = me["result"]?["username"]?.ToString() ?? me["result"]?["id"]?.ToString() ?? "bot";
+				session = new BotSession(http, api_base, bot_token, username);
+				ActiveSession = session;
+				Status = new("connected", $"Telegram @{username} 已连接", DateTimeOffset.UtcNow);
+				backoff = 2;
+
+				while (!loop_cancel.Token.IsCancellationRequested) {
+					var req = new JsonObject {
+						["timeout"] = poll_timeout,
+						["allowed_updates"] = new JsonArray("message")
+					};
+					if (offset > 0) {
+						req["offset"] = offset;
+					}
+					JsonObject updates = await session.CallJsonAsync("getUpdates", req, loop_cancel.Token);
+					if (updates["result"] is JsonArray list) {
+						foreach (JsonNode? item in list) {
+							if (item is not JsonObject update) {
+								continue;
+							}
+							if (update["update_id"]?.GetValue<long>() is long uid && uid >= offset) {
+								offset = uid + 1;
+							}
+							if (update["message"] is JsonObject message) {
+								HandleInbound(context, message);
+							}
+						}
+					}
+				}
+			}
+			catch (OperationCanceledException) when (token.IsCancellationRequested) {
+				break;
+			}
+			catch (Exception error) {
+				Status = new("reconnecting", $"等待重连（{backoff}s 后）", last_error: error.Message);
+			}
+			finally {
+				ActiveSession = null;
+				session?.Dispose();
+				lock (Sync) {
+					if (ReferenceEquals(SessionCancel, loop_cancel)) {
+						SessionCancel = null;
+					}
+				}
+			}
+			if (!token.IsCancellationRequested) {
+				try {
+					await Task.Delay(TimeSpan.FromSeconds(backoff), token);
+				}
+				catch (OperationCanceledException) {
+					break;
+				}
+				backoff = Math.Min(30, backoff * 2);
+			}
+		}
+	}
+
+	private void HandleInbound(ChannelContext context, JsonObject message) {
+		JsonObject? chat = message["chat"] as JsonObject;
+		JsonObject? from = message["from"] as JsonObject;
+		if (chat is null || from is null || from["is_bot"]?.GetValue<bool>() == true) {
+			return;
+		}
+		string? chat_type = chat["type"]?.ToString();
+		string? chat_id = chat["id"]?.ToString();
+		string? user_id = from["id"]?.ToString();
+		string? message_id = message["message_id"]?.ToString();
+		if (string.IsNullOrEmpty(chat_id) || string.IsNullOrEmpty(user_id)) {
+			return;
+		}
+		using SqlSession sql = context.Database.Open();
+		JsonObject? conversation = chat_type switch {
+			"private" => sql.One(
+				"SELECT c.conversation_id FROM channel_bindings b JOIN conversations c ON c.owner_person_id=b.person_id WHERE b.channel_type=$p0 AND b.channel_instance_id=$p1 AND b.external_user_id=$p2 AND b.active=1 AND c.kind IN ('private','owner_unified') ORDER BY c.kind='owner_unified' DESC LIMIT 1",
+				ChannelType, ChannelId, user_id),
+			"group" or "supergroup" => sql.One(
+				"SELECT conversation_id FROM conversations WHERE kind='group' AND channel_type=$p0 AND external_conversation_id=$p1",
+				ChannelType, "group:" + chat_id),
+			_ => null
+		};
+		if (conversation is null) {
+			return;
+		}
+		string text = ExtractText(message);
+		if (string.IsNullOrWhiteSpace(text)) {
+			return;
+		}
+		string display = BuildDisplayName(from, user_id);
+		context.Inbound.AppendInbound(
+			conversation.Required("conversation_id"),
+			ChannelType,
+			ChannelId,
+			user_id,
+			display,
+			text,
+			string.IsNullOrEmpty(message_id) ? null : $"{chat_id}:{message_id}");
+	}
+
+	private static string BuildDisplayName(JsonObject from, string fallback) {
+		string first = from["first_name"]?.ToString() ?? "";
+		string last = from["last_name"]?.ToString() ?? "";
+		string combined = (first + " " + last).Trim();
+		if (!string.IsNullOrEmpty(combined)) {
+			return combined;
+		}
+		string? username = from["username"]?.ToString();
+		return string.IsNullOrWhiteSpace(username) ? fallback : "@" + username;
+	}
+
+	private static string ExtractText(JsonObject message) {
+		var parts = new List<string>();
+		string? text = message["text"]?.ToString() ?? message["caption"]?.ToString();
+		if (!string.IsNullOrWhiteSpace(text)) {
+			parts.Add(text);
+		}
+		if (message["photo"] is JsonArray { Count: > 0 }) {
+			parts.Add("[图片]");
+		}
+		if (message["document"] is JsonObject doc) {
+			string? name = doc["file_name"]?.ToString();
+			parts.Add(string.IsNullOrWhiteSpace(name) ? "[文件]" : $"[文件: {name}]");
+		}
+		if (message["sticker"] is JsonObject sticker) {
+			string? emoji = sticker["emoji"]?.ToString();
+			parts.Add(string.IsNullOrWhiteSpace(emoji) ? "[贴纸]" : $"[贴纸 {emoji}]");
+		}
+		if (message["voice"] is not null || message["audio"] is not null) {
+			parts.Add("[语音]");
+		}
+		return string.Join(' ', parts).Trim();
+	}
+
+	public async Task StopAsync() {
+		Task worker;
+		lock (Sync) {
+			Lifetime?.Cancel();
+			worker = Worker;
+		}
+		try {
+			await worker;
+		}
+		catch (OperationCanceledException) { }
+		lock (Sync) {
+			Lifetime?.Dispose();
+			Lifetime = null;
+			Status = new("offline", "");
+		}
+	}
+
+	public Task ReconnectAsync() {
+		lock (Sync) {
+			if (SessionCancel is not null) {
+				Status = new("reconnecting", "正在重连 Telegram");
+				SessionCancel.Cancel();
+			}
+		}
+		return Task.CompletedTask;
+	}
+
+	public ChannelStatus GetStatus() {
+		return Status;
+	}
+
+	public async Task<DeliveryReceipt> SendAsync(OutboundMessage message, CancellationToken cancellation_token) {
+		BotSession? session = ActiveSession;
+		if (session is null || Status.State != "connected") {
+			return new("failed", null, "Telegram 通道离线", "offline");
+		}
+		string target = message.TargetAddress;
+		string raw = target.StartsWith("group:", StringComparison.Ordinal) ? target[6..] : target.StartsWith("private:", StringComparison.Ordinal) ? target[8..] : target;
+		if (!long.TryParse(raw, out long chat_id)) {
+			return new("failed", null, "Telegram 会话地址无效", target);
+		}
+		try {
+			string? last_id = null;
+			if (!string.IsNullOrWhiteSpace(message.Text)) {
+				foreach (string chunk in ChunkText(message.Text, 4000)) {
+					JsonObject sent = await session.CallJsonAsync("sendMessage", new JsonObject { ["chat_id"] = chat_id, ["text"] = chunk }, cancellation_token);
+					last_id = sent["result"]?["message_id"]?.ToString() ?? last_id;
+				}
+			}
+			string? root = BlobRoot;
+			if (root is not null) {
+				foreach (Attachment att in message.Attachments) {
+					if (att.StoragePath is null) {
+						continue;
+					}
+					string path = Path.Combine(root, att.StoragePath);
+					if (!File.Exists(path)) {
+						continue;
+					}
+					bool is_image = att.Kind == "image";
+					using var form = new MultipartFormDataContent();
+					form.Add(new StringContent(chat_id.ToString()), "chat_id");
+					byte[] bytes = await File.ReadAllBytesAsync(path, cancellation_token);
+					var file_content = new ByteArrayContent(bytes);
+					file_content.Headers.ContentType = MediaTypeHeaderValue.Parse(string.IsNullOrWhiteSpace(att.MimeType) ? "application/octet-stream" : att.MimeType);
+					form.Add(file_content, is_image ? "photo" : "document", string.IsNullOrWhiteSpace(att.OriginalName) ? "file" : att.OriginalName);
+					JsonObject sent = await session.CallMultipartAsync(is_image ? "sendPhoto" : "sendDocument", form, cancellation_token);
+					last_id = sent["result"]?["message_id"]?.ToString() ?? last_id;
+				}
+			}
+			return last_id is null ? new("uncertain", null, "Telegram 未返回消息编号", null) : new("accepted", last_id, "Telegram 已接收", null);
+		}
+		catch (Exception error) when (error is OperationCanceledException or HttpRequestException or IOException) {
+			return new("uncertain", null, "未收到 Telegram 确认", error.Message);
+		}
+		catch (Exception error) {
+			return new("failed", null, "Telegram 投递失败", error.Message);
+		}
+	}
+
+	private static IEnumerable<string> ChunkText(string text, int max_len) {
+		for (int i = 0; i < text.Length; i += max_len) {
+			yield return text.Substring(i, Math.Min(max_len, text.Length - i));
+		}
+	}
+
+	public IReadOnlyList<ToolDefinition> GetTools() {
+		return [
+			new() {
+				Name = "telegram_call",
+				Provider = Name,
+				Category = "channel",
+				Description = "调用 Telegram Bot API 方法（仅在 Telegram 插件启用时可用）",
+				InputSchema = JsonNode.Parse("""{"type":"object","properties":{"method":{"type":"string"},"parameters":{"type":"object"}},"required":["method","parameters"]}""")!.AsObject()
+			}
+		];
+	}
+
+	public async Task<JsonNode?> InvokeAsync(string name, JsonObject arguments, CancellationToken cancellation_token) {
+		BotSession session = ActiveSession ?? throw new InvalidOperationException("Telegram 通道离线");
+		return await session.CallJsonAsync(arguments.Required("method"), arguments["parameters"]?.AsObject() ?? new JsonObject(), cancellation_token);
+	}
+}

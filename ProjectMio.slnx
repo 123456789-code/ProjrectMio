@@ -2,6 +2,8 @@
 	<Project Path="src/Mio.Core/Mio.Core.csproj" />
 	<Project Path="src/Mio.Host/Mio.Host.csproj" />
 	<Project Path="src/Mio.Channels.Qq/Mio.Channels.Qq.csproj" />
+	<Project Path="src/Mio.Channels.Telegram/Mio.Channels.Telegram.csproj" />
+	<Project Path="src/Mio.Plugins.Cloudflare/Mio.Plugins.Cloudflare.csproj" />
 	<Project Path="src/Mio.Tray/Mio.Tray.csproj" />
 	<Project Path="tests/Mio.Tests/Mio.Tests.csproj" />
 </Solution>

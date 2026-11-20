@@ -6,7 +6,11 @@
   "TerritoryRoot": "D:\\Fish",
   "WebDistPath": "web/dist",
   "TimeZone": "Asia/Shanghai",
-  "PluginAssemblies": [],
+  "PluginAssemblies": [
+    "src/Mio.Channels.Qq/bin/Release/net10.0/Mio.Channels.Qq.dll",
+    "src/Mio.Channels.Telegram/bin/Release/net10.0/Mio.Channels.Telegram.dll",
+    "src/Mio.Plugins.Cloudflare/bin/Release/net10.0/Mio.Plugins.Cloudflare.dll"
+  ],
   "Engine": {
     "Provider": "dsh-acp",
     "DshProvider": "deepseek-account",
@@ -33,6 +37,25 @@
       "BotId": "",
       "AttachmentRoots": [],
       "ImageCacheRoots": []
+    },
+    "Telegram": {
+      "Enabled": false,
+      "TokenEnv": "MIO_TELEGRAM_BOT_TOKEN",
+      "TokenFile": "runtime/telegram/bot.token",
+      "ApiBaseUrl": "https://api.telegram.org",
+      "ProxyUrl": "",
+      "PollTimeoutSeconds": 25
+    },
+    "Cloudflare": {
+      "Enabled": false,
+      "ExecutablePath": "tools/cloudflared/cloudflared.exe",
+      "TokenFile": "runtime/cloudflared/tunnel.token",
+      "TokenEnv": "MIO_CLOUDFLARE_TUNNEL_TOKEN",
+      "PublicHost": "",
+      "Protocol": "http2",
+      "EdgeIpVersion": "4",
+      "LocalUrl": "http://127.0.0.1:18765",
+      "MetricsAddress": "127.0.0.1:20242"
     }
   }
 }

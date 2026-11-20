@@ -77,6 +77,7 @@ public sealed class QqChannelPlugin : IChannelPlugin, IToolProvider {
 
 	public Task StartAsync(ChannelContext context, CancellationToken cancellation_token) {
 		cancellation_token.ThrowIfCancellationRequested();
+		BlobRoot = Path.Combine(context.Database.DirectoryPath, "attachments");
 		lock (Sync) {
 			if (Lifetime is null) {
 				Lifetime = new();
@@ -88,6 +89,7 @@ public sealed class QqChannelPlugin : IChannelPlugin, IToolProvider {
 	}
 
 	private async Task RunAsync(ChannelContext context, CancellationToken token) {
+		int backoff_seconds = 1;
 		while (!token.IsCancellationRequested) {
 			using var link = new Connection();
 			using CancellationTokenRegistration shutdown = token.Register(link.Closed.Cancel);
@@ -108,6 +110,7 @@ public sealed class QqChannelPlugin : IChannelPlugin, IToolProvider {
 					if (!Success(login) || login["data"]?["user_id"]?.ToString() != bot) {
 						throw new InvalidDataException("登录身份验证失败");
 					}
+					backoff_seconds = 1;
 					await reader;
 				}
 				finally {
@@ -116,14 +119,15 @@ public sealed class QqChannelPlugin : IChannelPlugin, IToolProvider {
 				}
 			}
 			catch (Exception error) {
-				Status = new("reconnecting", "等待重连", last_error: error.Message);
+				Status = new("reconnecting", $"等待重连（{backoff_seconds}s 后）", last_error: error.Message);
 			}
 			finally {
 				lock (Sync) {
 					Current = null;
 				}
 			}
-			await Task.Delay(TimeSpan.FromSeconds(1), token);
+			await Task.Delay(TimeSpan.FromSeconds(backoff_seconds), token);
+			backoff_seconds = Math.Min(30, backoff_seconds * 2);
 		}
 	}
 
@@ -143,7 +147,8 @@ public sealed class QqChannelPlugin : IChannelPlugin, IToolProvider {
 				JsonObject data = JsonNode.Parse(frame.ToArray())!.AsObject();
 				if (data["echo"]?.ToString() is string echo && link.Pending.TryGetValue(echo, out TaskCompletionSource<JsonObject>? result)) {
 					if (echo == link.LoginEcho && Success(data) && data["data"]?["user_id"]?.ToString() == bot) {
-						Status = new("connected", "已连接", DateTimeOffset.UtcNow);
+						string nick = data["data"]?["nickname"]?.ToString() ?? bot;
+						Status = new("connected", $"QQ {nick} ({bot}) 已连接", DateTimeOffset.UtcNow);
 					}
 					result.TrySetResult(data);
 				}
@@ -155,6 +160,49 @@ public sealed class QqChannelPlugin : IChannelPlugin, IToolProvider {
 		finally {
 			link.Closed.Cancel();
 		}
+	}
+
+	private static string ExtractSegments(JsonNode? message, JsonNode? raw_message) {
+		if (message is not JsonArray segments) {
+			return (message ?? raw_message)?.ToString() ?? "";
+		}
+		var parts = new List<string>();
+		foreach (JsonNode? segment in segments) {
+			string? kind = segment?["type"]?.ToString();
+			JsonObject? payload = segment?["data"] as JsonObject;
+			switch (kind) {
+			case "text":
+				string? t = payload?["text"]?.ToString();
+				if (!string.IsNullOrEmpty(t)) {
+					parts.Add(t);
+				}
+				break;
+			case "at":
+				string? qq = payload?["qq"]?.ToString();
+				if (!string.IsNullOrEmpty(qq)) {
+					parts.Add($"[@{qq}]");
+				}
+				break;
+			case "image":
+				string? file = payload?["file"]?.ToString() ?? payload?["url"]?.ToString();
+				parts.Add(string.IsNullOrWhiteSpace(file) ? "[图片]" : $"[图片: {Path.GetFileName(file)}]");
+				break;
+			case "file":
+				string? name = payload?["name"]?.ToString() ?? payload?["file"]?.ToString();
+				parts.Add(string.IsNullOrWhiteSpace(name) ? "[文件]" : $"[文件: {name}]");
+				break;
+			case "face":
+				parts.Add("[表情]");
+				break;
+			case "reply":
+				string? reply_id = payload?["id"]?.ToString();
+				if (!string.IsNullOrEmpty(reply_id)) {
+					parts.Add($"[引用消息:{reply_id}]");
+				}
+				break;
+			}
+		}
+		return string.Concat(parts);
 	}
 
 	private void Append(ChannelContext context, JsonObject data, string user) {
@@ -171,7 +219,10 @@ public sealed class QqChannelPlugin : IChannelPlugin, IToolProvider {
 		if (string.IsNullOrWhiteSpace(display)) {
 			display = data["sender"]?["nickname"]?.ToString();
 		}
-		string text = data["message"] is JsonArray segments ? string.Concat(segments.Where(segment => segment?["type"]?.ToString() == "text").Select(segment => segment?["data"]?["text"]?.ToString())) : (data["message"] ?? data["raw_message"])?.ToString() ?? "";
+		string text = ExtractSegments(data["message"], data["raw_message"]);
+		if (string.IsNullOrWhiteSpace(text)) {
+			return;
+		}
 		context.Inbound.AppendInbound(conversation.Required("conversation_id"), ChannelType, ChannelId, user, string.IsNullOrWhiteSpace(display) ? user : display, text, data["message_id"]?.ToString());
 	}
 
@@ -216,6 +267,8 @@ public sealed class QqChannelPlugin : IChannelPlugin, IToolProvider {
 		return reply["status"]?.ToString() == "ok" && reply["retcode"]?.ToString() == "0";
 	}
 
+	private volatile string? BlobRoot;
+
 	public async Task<DeliveryReceipt> SendAsync(OutboundMessage message, CancellationToken cancellation_token) {
 		Connection? link = Active();
 		if (link is null) {
@@ -228,7 +281,29 @@ public sealed class QqChannelPlugin : IChannelPlugin, IToolProvider {
 			return new("failed", null, "地址无效", target);
 		}
 		try {
-			JsonObject reply = await link.CallAsync(group ? "send_group_msg" : "send_private_msg", new JsonObject { [group ? "group_id" : "user_id"] = id, ["message"] = message.Text, ["auto_escape"] = true }, cancellation_token);
+			JsonObject payload = new() { [group ? "group_id" : "user_id"] = id };
+			var segments = new JsonArray();
+			if (!string.IsNullOrEmpty(message.Text)) {
+				segments.Add(new JsonObject { ["type"] = "text", ["data"] = new JsonObject { ["text"] = message.Text } });
+			}
+			string? root = BlobRoot;
+			if (root is not null) {
+				foreach (Attachment att in message.Attachments.Where(item => item.Kind == "image" && item.StoragePath is not null)) {
+					string file = Path.Combine(root, att.StoragePath!);
+					if (File.Exists(file)) {
+						string b64 = Convert.ToBase64String(await File.ReadAllBytesAsync(file, cancellation_token));
+						segments.Add(new JsonObject { ["type"] = "image", ["data"] = new JsonObject { ["file"] = "base64://" + b64 } });
+					}
+				}
+			}
+			if (segments.Count > 1 || (segments.Count == 1 && message.Attachments.Count > 0)) {
+				payload["message"] = segments;
+			}
+			else {
+				payload["message"] = message.Text;
+				payload["auto_escape"] = true;
+			}
+			JsonObject reply = await link.CallAsync(group ? "send_group_msg" : "send_private_msg", payload, cancellation_token);
 			if (!Success(reply)) {
 				return new("failed", null, "平台拒绝", reply.ToJsonString());
 			}
