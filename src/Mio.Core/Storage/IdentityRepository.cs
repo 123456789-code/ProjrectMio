@@ -25,19 +25,19 @@ public sealed class IdentityRepository(Database db) {
 		});
 	}
 
-	private string CreatePerson(SqlSession session, string name, string? preferred) {
+	internal string CreatePerson(SqlSession session, string name, string? preferred) {
 		string person_id = Database.Id();
 		session.Execute("INSERT INTO persons(person_id,display_name,preferred_name,created_at,updated_at) VALUES($p0,$p1,$p2,$p3,$p3)", person_id, name, preferred, db.Now);
 		return person_id;
 	}
 
-	private void EnsureConversation(SqlSession session, string role, string? person_id) {
+	internal void EnsureConversation(SqlSession session, string role, string? person_id) {
 		if (person_id is null) {
 			return;
 		}
 		bool owner = role == "owner";
 		string suffix = owner ? "owner" : "person:" + person_id;
-		session.Execute("INSERT INTO conversations(conversation_id,kind,isolation_scope_id,title,channel_type,owner_person_id,created_at,updated_at) VALUES($p0,$p1,$p2,'御坂澪',$p3,$p4,$p5,$p5) ON CONFLICT(conversation_id) DO NOTHING",
+		session.Execute("INSERT INTO conversations(conversation_id,kind,isolation_scope_id,title,channel_type,owner_person_id,created_at,updated_at) VALUES($p0,$p1,$p2,'御坂澪',$p3,$p4,$p5,$p5) ON CONFLICT(conversation_id) DO UPDATE SET owner_person_id=excluded.owner_person_id WHERE conversations.owner_person_id IS NULL",
 			"conv:" + suffix, owner ? "owner_unified" : "private", "scope:" + suffix, owner ? "unified" : "web", person_id, db.Now);
 	}
 

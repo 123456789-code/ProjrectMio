@@ -4,6 +4,8 @@ using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.DependencyInjection;
 using Mio.Core.Storage;
 using Mio.Host;
@@ -18,11 +20,18 @@ public sealed class TestClock : TimeProvider {
 	}
 }
 
-internal sealed class TestHost(Action<IServiceCollection>? configure = null) : WebApplicationFactory<Program> {
+internal sealed class TestHost(Action<IServiceCollection>? configure = null, IReadOnlyDictionary<string, string?>? settings = null) : WebApplicationFactory<Program> {
 	internal string State { get; } = Path.Combine(AppContext.BaseDirectory, "stage1-tests", Guid.NewGuid().ToString());
 	internal TestClock Clock { get; } = new();
 	internal TraySecret Secret { get; } = new();
 	internal Database Db => Services.GetRequiredService<Database>();
+
+	protected override IHost CreateHost(IHostBuilder builder) {
+		if (settings is not null) {
+			builder.ConfigureHostConfiguration(config => config.AddInMemoryCollection(settings));
+		}
+		return base.CreateHost(builder);
+	}
 
 	protected override void ConfigureWebHost(IWebHostBuilder builder) {
 		builder.UseSetting("StateDirectory", State);

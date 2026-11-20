@@ -16,7 +16,7 @@ namespace Mio.Tests;
 public sealed class Stage3Tests {
 	private const string ORIGINAL = "昨晚走错路在桥边买了瓶橘子汽水，意外挺好喝";
 	private const string EMPTY = """{"episodes":[],"reinforcements":[],"fact_updates":[]}""";
-	private sealed class FakeEngine : IAgentEngine {
+	internal sealed class FakeEngine : IAgentEngine {
 		public string Name => "stage3";
 		public bool Ready => true;
 		public int ActiveScopeCount => 0;

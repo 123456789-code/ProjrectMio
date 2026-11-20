@@ -1,6 +1,7 @@
 ﻿namespace Mio.Core;
 
 public sealed class MioConfiguration {
+	public string[] PluginAssemblies { get; init; } = [];
 	public string ListenUrl { get; init; } = "http://127.0.0.1:18765";
 	public string[] PublicOrigins { get; init; } = [];
 	public bool TrustForwardedHeaders { get; init; }

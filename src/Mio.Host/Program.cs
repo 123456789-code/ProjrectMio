@@ -11,6 +11,7 @@ using Microsoft.Extensions.FileProviders;
 using Mio.Core;
 using Mio.Core.Chat;
 using Mio.Core.Tools;
+using Mio.Core.Migration;
 using Mio.Core.Memory;
 using Mio.Core.Initiative;
 using Mio.Core.Domain;
@@ -30,7 +31,15 @@ public partial class Program {
 		}
 		var builder = WebApplication.CreateBuilder(command == "run" ? (has_command ? args[1..] : args) : []);
 		builder.Logging.ClearProviders().AddJsonConsole();
-		builder.Configuration.AddJsonFile("mio.local.json", optional: true).AddEnvironmentVariables().AddEnvironmentVariables("MIO_");
+		builder.Configuration.AddJsonFile(Arg(args, "--tray-config") ?? "mio.local.json", optional: true).AddEnvironmentVariables().AddEnvironmentVariables("MIO_");
+		if (command == "import-fish") {
+			string source = Arg(args, "--source") ?? throw new ArgumentException("缺少 --source");
+			string state = builder.Configuration["StateDirectory"] ?? new MioConfiguration().StateDirectory;
+			FishAgentMigrator.CheckDestination(source, state);
+			var migrator = new FishAgentMigrator(new Database(state, TimeProvider.System));
+			Console.WriteLine(JsonSerializer.Serialize(migrator.Import(source), Database.Json));
+			return 0;
+		}
 		builder.WebHost.UseUrls(builder.Configuration["ListenUrl"] ?? new MioConfiguration().ListenUrl);
 		builder.Services.AddSingleton(services => services.GetRequiredService<IConfiguration>().Get<MioConfiguration>() ?? new MioConfiguration());
 		builder.Services.AddSingleton(TimeProvider.System);
@@ -41,6 +50,9 @@ public partial class Program {
 		builder.Services.AddSingleton<RuntimeConfig>();
 		builder.Services.AddSingleton<ApprovalService>();
 		builder.Services.AddSingleton<QuotaService>();
+		foreach (IChannelPlugin plugin in PluginLoader.Load(builder.Configuration.GetSection("PluginAssemblies").Get<string[]>() ?? [])) {
+			builder.Services.AddSingleton(plugin);
+		}
 		builder.Services.AddSingleton<PluginHost>();
 		builder.Services.AddSingleton(services => new ChannelContext(services.GetRequiredService<Database>(), ChannelSettings(services.GetRequiredService<IConfiguration>().GetSection("Channels")).AsObject()));
 		builder.Services.AddSingleton<SocketHub>();
@@ -103,20 +115,26 @@ public partial class Program {
 			return 0;
 		}
 		if (command != "run") {
-			Console.Error.WriteLine("Mio.Host init-root | init-owner [--username NAME] [--password PASSWORD] | run");
+			Console.Error.WriteLine("Mio.Host init-root | init-owner [--username NAME] [--password PASSWORD] | import-fish --source DIR | run");
 			return 1;
 		}
 		Configure(app);
 		HostControl control = app.Services.GetRequiredService<HostControl>();
+		if (Arg(args, "--tray-config") is not null) {
+			_ = Task.Run(async () => {
+				await Console.In.ReadLineAsync();
+				app.Lifetime.StopApplication();
+			});
+		}
 		await app.RunAsync();
 		return control.ExitCode;
 	}
 
 	private static JsonNode ChannelSettings(IConfigurationSection section) {
-		if (section.Value is string value) {
+		IConfigurationSection[] children = [.. section.GetChildren()];
+		if (children.Length == 0 && section.Value is string value) {
 			return bool.TryParse(value, out bool flag) ? JsonValue.Create(flag)! : JsonValue.Create(value)!;
 		}
-		IConfigurationSection[] children = [.. section.GetChildren()];
 		if (children.Length > 0 && children.All(child => int.TryParse(child.Key, out _))) {
 			return new JsonArray([.. children.Select(ChannelSettings)]);
 		}

@@ -6,8 +6,10 @@
   "TerritoryRoot": "D:\\Fish",
   "WebDistPath": "web/dist",
   "TimeZone": "Asia/Shanghai",
+  "PluginAssemblies": [],
   "Engine": {
     "Provider": "dsh-acp",
+    "DshProvider": "deepseek-account",
     "DshExecutable": "C:\\Program Files\\DeepSeek Harness\\DeepSeek Harness.exe",
     "DshArguments": [
       "--expose-internals",

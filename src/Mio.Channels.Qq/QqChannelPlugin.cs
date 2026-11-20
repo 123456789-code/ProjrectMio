@@ -1,0 +1,251 @@
+﻿using System.Collections.Concurrent;
+using System.Net.WebSockets;
+using System.Text;
+using System.Text.Json.Nodes;
+using Mio.Core.Domain;
+using Mio.Core.Plugins;
+using Mio.Core.Storage;
+
+namespace Mio.Channels.Qq;
+
+public sealed class QqChannelPlugin : IChannelPlugin, IToolProvider {
+	public string ChannelId => "qq-main";
+	public string ChannelType => "qq";
+	public string DisplayName => "QQ (NapCat)";
+	public string Name => "qq";
+
+	private readonly Lock Sync = new();
+	private CancellationTokenSource? Lifetime;
+	private Task Worker = Task.CompletedTask;
+	private Connection? Current;
+	private volatile ChannelStatus Status = new("offline", "");
+
+	private sealed class Connection : IDisposable {
+		internal string LoginEcho { get; } = Database.Id();
+		internal readonly ClientWebSocket Socket = new();
+		internal readonly CancellationTokenSource Closed = new();
+		internal readonly SemaphoreSlim SendLock = new(1);
+		internal readonly ConcurrentDictionary<string, TaskCompletionSource<JsonObject>> Pending = new();
+
+		internal async Task<JsonObject> CallAsync(string action, JsonObject parameters, CancellationToken token, string? handshake = null) {
+			using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token, Closed.Token);
+			deadline.CancelAfter(TimeSpan.FromSeconds(15));
+			string echo = handshake ?? Database.Id();
+			var result = new TaskCompletionSource<JsonObject>(TaskCreationOptions.RunContinuationsAsynchronously);
+			Pending[echo] = result;
+			try {
+				byte[] frame = Encoding.UTF8.GetBytes(new JsonObject { ["action"] = action, ["params"] = parameters.DeepClone(), ["echo"] = echo }.ToJsonString());
+				await SendLock.WaitAsync(deadline.Token);
+				try {
+					await Socket.SendAsync(frame.AsMemory(), WebSocketMessageType.Text, true, deadline.Token);
+				}
+				finally {
+					SendLock.Release();
+				}
+				return await result.Task.WaitAsync(deadline.Token);
+			}
+			finally {
+				Pending.TryRemove(echo, out _);
+			}
+		}
+
+		public void Dispose() {
+			Closed.Cancel();
+			Socket.Dispose();
+		}
+	}
+
+	private static string? Field(JsonObject? node, string key) {
+		return node?.FirstOrDefault(pair => pair.Key.Equals(key, StringComparison.OrdinalIgnoreCase)).Value?.ToString();
+	}
+
+	private static string? Token(JsonObject settings, string bot) {
+		string? variable = Field(settings, "TokenEnv");
+		string? token = string.IsNullOrEmpty(variable) ? null : Environment.GetEnvironmentVariable(variable);
+		string? path = Field(settings, "NapCatConfigPath");
+		if (!string.IsNullOrEmpty(token) || string.IsNullOrEmpty(path)) {
+			return token;
+		}
+		if (Directory.Exists(path)) {
+			path = Path.Combine(path, $"onebot11_{bot}.json");
+		}
+		JsonObject? network = JsonNode.Parse(File.ReadAllText(path))?["network"]?.AsObject();
+		JsonArray? servers = network?.FirstOrDefault(pair => pair.Key.Equals("websocketServers", StringComparison.OrdinalIgnoreCase)).Value?.AsArray();
+		Uri? endpoint = Uri.TryCreate(Field(settings, "Endpoint"), UriKind.Absolute, out Uri? parsed) ? parsed : null;
+		return servers?.FirstOrDefault(server => (bool?)server?["enable"] != false && (server?["port"] is null || server["port"]!.ToString() == endpoint?.Port.ToString()))?["token"]?.ToString();
+	}
+
+	public Task StartAsync(ChannelContext context, CancellationToken cancellation_token) {
+		cancellation_token.ThrowIfCancellationRequested();
+		lock (Sync) {
+			if (Lifetime is null) {
+				Lifetime = new();
+				Status = new("reconnecting", "正在连接");
+				Worker = RunAsync(context, Lifetime.Token);
+			}
+		}
+		return Task.CompletedTask;
+	}
+
+	private async Task RunAsync(ChannelContext context, CancellationToken token) {
+		while (!token.IsCancellationRequested) {
+			using var link = new Connection();
+			using CancellationTokenRegistration shutdown = token.Register(link.Closed.Cancel);
+			lock (Sync) {
+				Current = link;
+			}
+			try {
+				JsonObject settings = context.Settings.FirstOrDefault(pair => pair.Key.Equals("Qq", StringComparison.OrdinalIgnoreCase)).Value?.AsObject() ?? throw new InvalidDataException("缺少通道配置");
+				string bot = Field(settings, "BotId") ?? throw new InvalidDataException("缺少 BotId");
+				string? secret = Token(settings, bot);
+				if (!string.IsNullOrEmpty(secret)) {
+					link.Socket.Options.SetRequestHeader("Authorization", "Bearer " + secret);
+				}
+				await link.Socket.ConnectAsync(new Uri(Field(settings, "Endpoint") ?? throw new InvalidDataException("缺少 Endpoint")), link.Closed.Token);
+				Task reader = ReceiveAsync(link, context, bot);
+				try {
+					JsonObject login = await link.CallAsync("get_login_info", [], link.Closed.Token, link.LoginEcho);
+					if (!Success(login) || login["data"]?["user_id"]?.ToString() != bot) {
+						throw new InvalidDataException("登录身份验证失败");
+					}
+					await reader;
+				}
+				finally {
+					link.Closed.Cancel();
+					await reader;
+				}
+			}
+			catch (Exception error) {
+				Status = new("reconnecting", "等待重连", last_error: error.Message);
+			}
+			finally {
+				lock (Sync) {
+					Current = null;
+				}
+			}
+			await Task.Delay(TimeSpan.FromSeconds(1), token);
+		}
+	}
+
+	private async Task ReceiveAsync(Connection link, ChannelContext context, string bot) {
+		byte[] buffer = new byte[8192];
+		try {
+			while (true) {
+				using var frame = new MemoryStream();
+				ValueWebSocketReceiveResult part;
+				do {
+					part = await link.Socket.ReceiveAsync(buffer.AsMemory(), link.Closed.Token);
+					if (part.MessageType == WebSocketMessageType.Close) {
+						throw new IOException("连接已关闭");
+					}
+					frame.Write(buffer, 0, part.Count);
+				} while (!part.EndOfMessage);
+				JsonObject data = JsonNode.Parse(frame.ToArray())!.AsObject();
+				if (data["echo"]?.ToString() is string echo && link.Pending.TryGetValue(echo, out TaskCompletionSource<JsonObject>? result)) {
+					if (echo == link.LoginEcho && Success(data) && data["data"]?["user_id"]?.ToString() == bot) {
+						Status = new("connected", "已连接", DateTimeOffset.UtcNow);
+					}
+					result.TrySetResult(data);
+				}
+				else if (Status.State == "connected" && data["post_type"]?.ToString() == "message" && data["self_id"]?.ToString() == bot && data["user_id"]?.ToString() is string user && user != bot) {
+					Append(context, data, user);
+				}
+			}
+		}
+		finally {
+			link.Closed.Cancel();
+		}
+	}
+
+	private void Append(ChannelContext context, JsonObject data, string user) {
+		using SqlSession session = context.Database.Open();
+		JsonObject? conversation = data["message_type"]?.ToString() switch {
+			"private" => session.One("SELECT c.conversation_id FROM channel_bindings b JOIN conversations c ON c.owner_person_id=b.person_id WHERE b.channel_type=$p0 AND b.channel_instance_id=$p1 AND b.external_user_id=$p2 AND b.active=1 AND c.kind IN ('private','owner_unified') ORDER BY c.kind='owner_unified' DESC LIMIT 1", ChannelType, ChannelId, user),
+			"group" => session.One("SELECT conversation_id FROM conversations WHERE kind='group' AND channel_type=$p0 AND external_conversation_id=$p1", ChannelType, "group:" + data["group_id"]),
+			_ => null
+		};
+		if (conversation is null) {
+			return;
+		}
+		string? display = data["sender"]?["card"]?.ToString();
+		if (string.IsNullOrWhiteSpace(display)) {
+			display = data["sender"]?["nickname"]?.ToString();
+		}
+		string text = data["message"] is JsonArray segments ? string.Concat(segments.Where(segment => segment?["type"]?.ToString() == "text").Select(segment => segment?["data"]?["text"]?.ToString())) : (data["message"] ?? data["raw_message"])?.ToString() ?? "";
+		context.Inbound.AppendInbound(conversation.Required("conversation_id"), ChannelType, ChannelId, user, string.IsNullOrWhiteSpace(display) ? user : display, text, data["message_id"]?.ToString());
+	}
+
+	public async Task StopAsync() {
+		Task worker;
+		lock (Sync) {
+			Lifetime?.Cancel();
+			worker = Worker;
+		}
+		try {
+			await worker;
+		}
+		catch (OperationCanceledException) { }
+		lock (Sync) {
+			Lifetime?.Dispose();
+			Lifetime = null;
+			Status = new("offline", "");
+		}
+	}
+
+	public Task ReconnectAsync() {
+		lock (Sync) {
+			if (Current is not null) {
+				Status = new("reconnecting", "正在重连");
+				Current.Closed.Cancel();
+			}
+		}
+		return Task.CompletedTask;
+	}
+
+	public ChannelStatus GetStatus() {
+		return Status;
+	}
+
+	private Connection? Active() {
+		lock (Sync) {
+			return Status.State == "connected" ? Current : null;
+		}
+	}
+
+	private static bool Success(JsonObject reply) {
+		return reply["status"]?.ToString() == "ok" && reply["retcode"]?.ToString() == "0";
+	}
+
+	public async Task<DeliveryReceipt> SendAsync(OutboundMessage message, CancellationToken cancellation_token) {
+		Connection? link = Active();
+		if (link is null) {
+			return new("failed", null, "通道离线", "offline");
+		}
+		string target = message.TargetAddress;
+		bool group = target.StartsWith("group:", StringComparison.Ordinal);
+		string number = group ? target[6..] : target.StartsWith("private:", StringComparison.Ordinal) ? target[8..] : target;
+		if (!long.TryParse(number, out long id)) {
+			return new("failed", null, "地址无效", target);
+		}
+		try {
+			JsonObject reply = await link.CallAsync(group ? "send_group_msg" : "send_private_msg", new JsonObject { [group ? "group_id" : "user_id"] = id, ["message"] = message.Text, ["auto_escape"] = true }, cancellation_token);
+			if (!Success(reply)) {
+				return new("failed", null, "平台拒绝", reply.ToJsonString());
+			}
+			string? platform_id = reply["data"]?["message_id"]?.ToString();
+			return platform_id is null ? new("uncertain", null, "平台未返回消息编号", null) : new("accepted", platform_id, "平台已接收", null);
+		}
+		catch (Exception error) when (error is OperationCanceledException or WebSocketException or IOException or ObjectDisposedException) {
+			return new("uncertain", null, "未收到平台确认", error.Message);
+		}
+	}
+
+	public IReadOnlyList<ToolDefinition> GetTools() {
+		return [new() { Name = "qq_call", Provider = Name, Category = "channel", Description = "调用 OneBot11 动作", InputSchema = JsonNode.Parse("""{"type":"object","properties":{"action":{"type":"string"},"parameters":{"type":"object"}},"required":["action","parameters"]}""")!.AsObject() }];
+	}
+
+	public async Task<JsonNode?> InvokeAsync(string name, JsonObject arguments, CancellationToken cancellation_token) {
+		Connection link = Active() ?? throw new InvalidOperationException("通道离线");
+		return await link.CallAsync(arguments.Required("action"), arguments["parameters"]!.AsObject(), cancellation_token);
+	}
+}
