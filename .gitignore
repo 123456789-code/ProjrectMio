@@ -9,7 +9,7 @@ TestResults/
 
 # Runtime & local secrets (never commit user data)
 runtime/
-tools/
+/tools/
 *.local.json
 *.sqlite
 *.sqlite-shm

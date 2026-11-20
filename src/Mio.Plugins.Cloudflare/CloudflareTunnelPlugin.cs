@@ -88,6 +88,8 @@ public sealed partial class CloudflareTunnelPlugin : IChannelPlugin {
 				string? metrics = Field(settings, "MetricsAddress");
 				string? token_file = ResolveTokenFile(settings, context.Database.DirectoryPath);
 				string local_url = Field(settings, "LocalUrl") is { Length: > 0 } local ? local : "http://127.0.0.1:18765";
+				int check_interval = int.TryParse(Field(settings, "HealthCheckIntervalSeconds"), out int sec) ? Math.Clamp(sec, 10, 300) : 20;
+				bool public_probe = !string.Equals(Field(settings, "PublicProbeEnabled"), "false", StringComparison.OrdinalIgnoreCase);
 
 				string log_dir = Path.Combine(context.Database.DirectoryPath, "logs");
 				Directory.CreateDirectory(log_dir);
@@ -129,20 +131,26 @@ public sealed partial class CloudflareTunnelPlugin : IChannelPlugin {
 
 				Task stderr_task = PumpLogsAsync(process.StandardError, log_file, public_host, run_cancel.Token);
 				Task stdout_task = PumpLogsAsync(process.StandardOutput, log_file, public_host, run_cancel.Token);
+				Task health_task = MonitorHealthAsync(metrics, public_host, local_url, token_file is not null && public_probe, check_interval, run_cancel, process);
 
 				await process.WaitForExitAsync(run_cancel.Token);
-				await Task.WhenAll(stderr_task, stdout_task);
+				await run_cancel.CancelAsync();
+				await Task.WhenAll(stderr_task, stdout_task, health_task);
 
-				if (!run_cancel.Token.IsCancellationRequested) {
+				if (!token.IsCancellationRequested) {
 					int code = process.ExitCode;
-					Status = new("reconnecting", $"隧道进程退出（代码 {code}），{backoff}s 后重连", last_error: $"cloudflared exited with {code}");
+					if (Status.State != "reconnecting") {
+						Status = new("reconnecting", $"隧道进程退出（代码 {code}），{backoff}s 后重连", last_error: $"cloudflared exited with {code}");
+					}
 				}
 			}
 			catch (OperationCanceledException) when (token.IsCancellationRequested) {
 				break;
 			}
 			catch (OperationCanceledException) {
-				Status = new("reconnecting", "正在重连 Cloudflare Tunnel");
+				if (Status.LastError is null) {
+					Status = new("reconnecting", "正在重连 Cloudflare Tunnel");
+				}
 				backoff = 2;
 			}
 			catch (Exception error) {
@@ -202,6 +210,101 @@ public sealed partial class CloudflareTunnelPlugin : IChannelPlugin {
 			}
 		}
 		catch (OperationCanceledException) { }
+	}
+
+	private async Task MonitorHealthAsync(string? metrics, string? public_host, string local_url, bool public_probe, int interval_seconds, CancellationTokenSource run_cancel, Process process) {
+		CancellationToken token = run_cancel.Token;
+		if (string.IsNullOrWhiteSpace(metrics) && (!public_probe || string.IsNullOrWhiteSpace(public_host))) {
+			return;
+		}
+		using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+		int zero_ready_streak = 0;
+		int degraded_streak = 0;
+		int public_fail_streak = 0;
+		int tick = 0;
+		try {
+			await Task.Delay(TimeSpan.FromSeconds(Math.Max(20, interval_seconds)), token);
+			while (!token.IsCancellationRequested && !process.HasExited) {
+				tick++;
+				if (!string.IsNullOrWhiteSpace(metrics)) {
+					int ready_connections = await ProbeMetricsReadyAsync(http, metrics, token);
+					if (ready_connections <= 0) {
+						zero_ready_streak++;
+						degraded_streak = 0;
+						Status = new("reconnecting", $"检测到隧道无活跃连接（第 {zero_ready_streak}/3 次）", last_error: "cloudflared /ready 报告 0 条连接");
+						if (zero_ready_streak >= 3) {
+							Status = new("reconnecting", "检测到隧道断连，正在自动重连", last_error: "连续 3 次健康检查无活跃连接，触发自愈重连");
+							Terminate(process);
+							await run_cancel.CancelAsync();
+							return;
+						}
+					}
+					else {
+						zero_ready_streak = 0;
+						string label = string.IsNullOrWhiteSpace(public_host) ? "Named Tunnel" : $"https://{public_host}";
+						if (ready_connections < 4) {
+							degraded_streak++;
+							Status = new("connected", $"已连接 {label}（部分断连：{ready_connections}/4 条连接）", Status.ConnectedAt ?? DateTimeOffset.UtcNow);
+							if (ready_connections == 1 && degraded_streak >= 6) {
+								Status = new("reconnecting", $"仅剩 1 条隧道连接持续异常，正在自动重建 {label}", last_error: "部分断连长时间未恢复，触发平滑重连");
+								Terminate(process);
+								await run_cancel.CancelAsync();
+								return;
+							}
+						}
+						else {
+							degraded_streak = 0;
+							Status = new("connected", $"已连接 {label}（{ready_connections} 条连接）", Status.ConnectedAt ?? DateTimeOffset.UtcNow);
+						}
+					}
+				}
+
+				if (public_probe && !string.IsNullOrWhiteSpace(public_host) && tick % 3 == 0) {
+					bool public_ok = await ProbeEndpointAsync(http, $"https://{public_host}/api/auth/bootstrap-status", token);
+					if (public_ok) {
+						public_fail_streak = 0;
+					}
+					else if (await ProbeEndpointAsync(http, local_url.TrimEnd('/') + "/api/auth/bootstrap-status", token)) {
+						public_fail_streak++;
+						if (public_fail_streak >= 2) {
+							Status = new("reconnecting", $"公网 https://{public_host} 连续不可达，正在自动重连", last_error: "本机服务正常但公网探活连续失败，触发自愈重连");
+							Terminate(process);
+							await run_cancel.CancelAsync();
+							return;
+						}
+					}
+				}
+
+				await Task.Delay(TimeSpan.FromSeconds(interval_seconds), token);
+			}
+		}
+		catch (OperationCanceledException) { }
+	}
+
+	private static async Task<int> ProbeMetricsReadyAsync(HttpClient http, string metrics_addr, CancellationToken token) {
+		try {
+			string url = metrics_addr.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || metrics_addr.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+				? metrics_addr.TrimEnd('/') + "/ready"
+				: "http://" + metrics_addr.TrimEnd('/') + "/ready";
+			using HttpResponseMessage response = await http.GetAsync(url, token);
+			string body = await response.Content.ReadAsStringAsync(token);
+			JsonObject? json = JsonNode.Parse(body) as JsonObject;
+			int ready = json?["readyConnections"]?.GetValue<int>() ?? (response.IsSuccessStatusCode ? 1 : 0);
+			return response.IsSuccessStatusCode ? ready : 0;
+		}
+		catch {
+			return 0;
+		}
+	}
+
+	private static async Task<bool> ProbeEndpointAsync(HttpClient http, string url, CancellationToken token) {
+		try {
+			using HttpResponseMessage response = await http.GetAsync(url, token);
+			return response.IsSuccessStatusCode;
+		}
+		catch {
+			return false;
+		}
 	}
 
 	private static void Terminate(Process? process) {

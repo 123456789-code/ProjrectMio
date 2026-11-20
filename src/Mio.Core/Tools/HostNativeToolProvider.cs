@@ -43,6 +43,11 @@ public sealed class HostNativeToolProvider(Database db, RuntimeConfig config, Co
 	}
 
 	public override async Task<JsonNode?> InvokeAsync(string name, JsonObject arguments, CancellationToken cancellation_token) {
+		JsonNode? result = await DispatchAsync(name, arguments, cancellation_token);
+		return LocalTime.LocalizeTree(result, zone);
+	}
+
+	private async Task<JsonNode?> DispatchAsync(string name, JsonObject arguments, CancellationToken cancellation_token) {
 		TurnContext turn = TurnContext.Current;
 		using SqlSession session = db.Open();
 		string? action = arguments.Optional("action");
@@ -128,9 +133,18 @@ public sealed class HostNativeToolProvider(Database db, RuntimeConfig config, Co
 			string at = arguments.Required("at");
 			JsonNode? quiet = config.Patch(new JsonObject { ["initiative"] = new JsonObject { ["quiet_until"] = at == "clear" ? null : Time(at) } })["initiative"]!["quiet_until"]?.DeepClone();
 			new AuditService(db).RecordMio("config.quiet_until", "config", "initiative.quiet_until", $"澪设置静音时间：{at}", new JsonObject { ["at"] = at, ["resolved"] = quiet?.DeepClone() });
-			return quiet;
+			return quiet is JsonValue qv && qv.TryGetValue(out string? qiso) ? JsonValue.Create(LocalTime.Format(qiso, zone)) : quiet;
 		case "runtime_status":
-			return JsonSerializer.SerializeToNode(new { Host = Environment.MachineName, Engine = new { turn.Engine.Name, turn.Engine.Ready, turn.Engine.ActiveScopeCount }, Channels = turn.Plugins.Statuses(), Tools = turn.Plugins.Tools().Select(tool => tool.Name), Queues = session.One("SELECT (SELECT count(*) FROM messages WHERE status='queued') AS messages,(SELECT count(*) FROM deliveries WHERE status='queued') AS deliveries,(SELECT count(*) FROM approvals WHERE status='pending') AS approvals,(SELECT count(*) FROM reminders WHERE status='pending') AS reminders") }, Database.Json);
+			DateTimeOffset now = db.Clock.GetUtcNow();
+			return JsonSerializer.SerializeToNode(new {
+				Host = Environment.MachineName,
+				Now = LocalTime.NowSummary(now, zone),
+				Timezone = zone.Id,
+				Engine = new { turn.Engine.Name, turn.Engine.Ready, turn.Engine.ActiveScopeCount },
+				Channels = turn.Plugins.Statuses(),
+				Tools = turn.Plugins.Tools().Select(tool => tool.Name),
+				Queues = session.One("SELECT (SELECT count(*) FROM messages WHERE status='queued') AS messages,(SELECT count(*) FROM deliveries WHERE status='queued') AS deliveries,(SELECT count(*) FROM approvals WHERE status='pending') AS approvals,(SELECT count(*) FROM reminders WHERE status='pending') AS reminders")
+			}, Database.Json);
 		case "persona_reference_image":
 			string? path = new[] {
 				Path.Combine(db.DirectoryPath, "persona-reference.png"),

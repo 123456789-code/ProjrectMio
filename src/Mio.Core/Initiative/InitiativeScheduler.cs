@@ -95,11 +95,12 @@ public sealed class InitiativeScheduler(Database db, TimeZoneInfo zone, IAgentEn
 		}
 		JsonObject details = new() {
 			["instructions"] = "自由决定是否探索、研究、使用工具、安排个人唤醒，或用 send_message 主动联系主人（已配置的通道会同步）。保持安静时输出 [[SILENT]]。",
-			["time"] = db.Now, ["idle_minutes"] = idle,
+			["time"] = LocalTime.Format(now, zone), ["time_weekday"] = LocalTime.Weekday(now, zone), ["idle_minutes"] = idle,
 			["poi_items"] = new JsonArray([.. session.Rows("SELECT * FROM poi_items WHERE status='active' ORDER BY priority DESC")]),
 			["pending_reminders"] = new JsonArray([.. session.Rows("SELECT * FROM reminders WHERE target_conversation_id='conv:owner' AND status='pending' ORDER BY due_at")]),
 			["enabled_channels"] = JsonSerializer.SerializeToNode(plugins.EnabledChannels.Select(channel => channel.ChannelId))
 		};
+		LocalTime.LocalizeTree(details, zone);
 		return await RunAsync(session, "conv:owner", kind, "mio_initiative", details, token);
 	}
 

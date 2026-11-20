@@ -28,7 +28,7 @@ public sealed class TurnContext(string trace_id, JsonObject conversation, JsonAr
 	public JsonArray Calls { get; } = [];
 }
 
-public sealed class ContextBuilder(Database db) {
+public sealed class ContextBuilder(Database db, TimeZoneInfo zone) {
 	public JsonArray Memories(string scope, string query, int episode_limit = 8, int fact_limit = 20, bool filter = false) {
 		return Memories(scope, query, episode_limit, fact_limit, filter, null);
 	}
@@ -88,8 +88,9 @@ public sealed class ContextBuilder(Database db) {
 		JsonObject latest = turn.Messages[^1]!.AsObject();
 		JsonObject speaker = session.One("SELECT p.person_id,p.display_name,p.preferred_name,coalesce(a.role,'guest') AS role FROM persons p LEFT JOIN accounts a USING(person_id) WHERE p.person_id=$p0", latest["sender_person_id"]) ?? new JsonObject { ["display_name"] = latest.Optional("sender_display_name"), ["role"] = "guest" };
 		string? prior_channel = session.One("SELECT source_channel FROM messages WHERE isolation_scope_id=$p0 AND sender_kind='person' AND ($p1 IS NULL OR rowid<(SELECT rowid FROM messages WHERE message_id=$p1)) ORDER BY rowid DESC LIMIT 1", turn.Scope, turn.Messages[0]!["message_id"])?.Optional("source_channel");
+		DateTimeOffset now = db.Clock.GetUtcNow();
 		var input = new JsonObject {
-			["speaker"] = speaker, ["time"] = db.Now, ["source_channel"] = latest.Optional("source_channel"),
+			["speaker"] = speaker, ["time"] = LocalTime.Format(now, zone), ["time_weekday"] = LocalTime.Weekday(now, zone), ["timezone"] = zone.Id, ["source_channel"] = latest.Optional("source_channel"),
 			["participants"] = new JsonArray([.. session.Rows("SELECT DISTINCT sender_person_id,sender_display_name FROM messages WHERE conversation_id=$p0 AND sender_kind='person'", turn.ConversationId)]),
 			["persona"] = persona, ["guidance"] = "以澪的身份自然交流。可以直接回复、分条发消息，或保持沉默。",
 			["conversation"] = turn.Conversation.DeepClone(), ["audience_scope"] = turn.Scope, ["messages"] = turn.Messages.DeepClone(),
@@ -103,6 +104,7 @@ public sealed class ContextBuilder(Database db) {
 			input["recent_window"] = new JsonArray([.. recent]);
 			input["thought_notes"] = new JsonArray([.. session.Rows("SELECT body FROM thought_notes WHERE isolation_scope_id=$p0 AND (expires_at IS NULL OR expires_at>$p1)", turn.Scope, db.Now)]);
 		}
+		LocalTime.LocalizeTree(input, zone);
 		session.Execute("UPDATE turn_traces SET model_input_json=$p1,injected_memories_json=$p2,mounted_tools_json=$p3,session_id=$p4 WHERE trace_id=$p0", turn.TraceId, input, memories, mounted, session_id);
 		return input;
 	}
