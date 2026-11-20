@@ -8,6 +8,7 @@ using Mio.Core.Tools;
 
 namespace Mio.Core.Memory;
 
+/// <summary>异步记忆整理器，定期把未整理的聊天消息提炼为 L2 情景记忆、记忆强化和 L3 精确事实。</summary>
 public sealed class MemoryConsolidator(Database db, IAgentEngine engine, QuotaService quotas) {
 	private readonly SemaphoreSlim Gate = new(1);
 	private const string ELIGIBLE = "consolidated=0 AND status='sent' AND sender_kind IN ('person','mio')";
@@ -28,6 +29,7 @@ public sealed class MemoryConsolidator(Database db, IAgentEngine engine, QuotaSe
 		return ProcessAsync(false, false, token);
 	}
 
+	/// <summary>按隔离域分批送入临时模型会话进行归纳，并将结果落库后标记消息为已整理。</summary>
 	private async Task<ConsolidationResult> ProcessAsync(bool manual, bool force, CancellationToken token) {
 		await Gate.WaitAsync(token);
 		try {
@@ -56,7 +58,7 @@ public sealed class MemoryConsolidator(Database db, IAgentEngine engine, QuotaSe
 					try {
 						result = await engine.RunTurnAsync(new TurnRequest {
 							Scope = ephemeral, TraceId = Database.Id(), Tools = [], BuildInput = (_, _) => input,
-							Stream = _ => { }, InvokeAsync = (_, _, _) => throw new InvalidOperationException()
+							InvokeAsync = (_, _, _) => throw new InvalidOperationException()
 						}, token);
 					}
 					finally {

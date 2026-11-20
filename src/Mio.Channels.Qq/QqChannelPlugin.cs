@@ -8,6 +8,7 @@ using Mio.Core.Storage;
 
 namespace Mio.Channels.Qq;
 
+/// <summary>QQ（NapCat OneBot11 正向 WebSocket）通道插件，负责保活收发消息并暴露 qq_call 工具。</summary>
 public sealed class QqChannelPlugin : IChannelPlugin, IToolProvider {
 	public string ChannelId => "qq-main";
 	public string ChannelType => "qq";
@@ -20,6 +21,7 @@ public sealed class QqChannelPlugin : IChannelPlugin, IToolProvider {
 	private Connection? Current;
 	private volatile ChannelStatus Status = new("offline", "");
 
+	/// <summary>单次 WebSocket 连接封装，通过 echo 字段匹配 OneBot11 请求与异步响应。</summary>
 	private sealed class Connection : IDisposable {
 		internal string LoginEcho { get; } = Database.Id();
 		internal readonly ClientWebSocket Socket = new();
@@ -52,6 +54,8 @@ public sealed class QqChannelPlugin : IChannelPlugin, IToolProvider {
 		public void Dispose() {
 			Closed.Cancel();
 			Socket.Dispose();
+			SendLock.Dispose();
+			Closed.Dispose();
 		}
 	}
 
@@ -88,6 +92,7 @@ public sealed class QqChannelPlugin : IChannelPlugin, IToolProvider {
 		return Task.CompletedTask;
 	}
 
+	/// <summary>连接并验证登录态，断线后按指数退避自动重连。</summary>
 	private async Task RunAsync(ChannelContext context, CancellationToken token) {
 		int backoff_seconds = 1;
 		while (!token.IsCancellationRequested) {
@@ -118,6 +123,12 @@ public sealed class QqChannelPlugin : IChannelPlugin, IToolProvider {
 					await reader;
 				}
 			}
+			catch (OperationCanceledException) when (token.IsCancellationRequested) {
+				break;
+			}
+			catch (OperationCanceledException) when (Status.State == "reconnecting" && Status.LastError is null) {
+				backoff_seconds = 1;
+			}
 			catch (Exception error) {
 				Status = new("reconnecting", $"等待重连（{backoff_seconds}s 后）", last_error: error.Message);
 			}
@@ -126,8 +137,10 @@ public sealed class QqChannelPlugin : IChannelPlugin, IToolProvider {
 					Current = null;
 				}
 			}
-			await Task.Delay(TimeSpan.FromSeconds(backoff_seconds), token);
-			backoff_seconds = Math.Min(30, backoff_seconds * 2);
+			if (!token.IsCancellationRequested) {
+				await Task.Delay(TimeSpan.FromSeconds(backoff_seconds), token);
+				backoff_seconds = Math.Min(30, backoff_seconds * 2);
+			}
 		}
 	}
 
@@ -205,6 +218,7 @@ public sealed class QqChannelPlugin : IChannelPlugin, IToolProvider {
 		return string.Concat(parts);
 	}
 
+	/// <summary>把 OneBot11 消息事件路由到已绑定的私聊或已登记群聊会话。</summary>
 	private void Append(ChannelContext context, JsonObject data, string user) {
 		using SqlSession session = context.Database.Open();
 		JsonObject? conversation = data["message_type"]?.ToString() switch {
@@ -269,6 +283,7 @@ public sealed class QqChannelPlugin : IChannelPlugin, IToolProvider {
 
 	private volatile string? BlobRoot;
 
+	/// <summary>发送文字与图片附件到指定 QQ 私聊或群聊，并返回投递回执。</summary>
 	public async Task<DeliveryReceipt> SendAsync(OutboundMessage message, CancellationToken cancellation_token) {
 		Connection? link = Active();
 		if (link is null) {

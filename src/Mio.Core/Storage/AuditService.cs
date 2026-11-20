@@ -2,6 +2,7 @@ using System.Text.Json.Nodes;
 
 namespace Mio.Core.Storage;
 
+/// <summary>审计日志服务，记录账号、御坂澪与系统的关键操作，并在落库前脱敏敏感字段。</summary>
 public sealed class AuditService(Database db) {
 	public void RecordAccount(string account_id, string username, string role, string action, string target_type, string? target_id, string summary, JsonNode? detail = null) {
 		Write("account", account_id, username, role, action, target_type, target_id, summary, detail);
@@ -26,6 +27,7 @@ public sealed class AuditService(Database db) {
 			""", actor, action, target_type, Math.Clamp(limit, 1, 200));
 	}
 
+	/// <summary>递归把 password/secret/token 等敏感字段替换成 ***。</summary>
 	public static JsonNode Sanitize(JsonNode? node) {
 		if (node is null) {
 			return new JsonObject();

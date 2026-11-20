@@ -4,6 +4,7 @@ using System.Text.Json;
 
 namespace Mio.Tray;
 
+/// <summary>Windows 桌面托盘程序入口，单实例运行：首次启动拉起托盘与宿主，重复打开直接拉起浏览器。</summary>
 internal static class Program {
 	[STAThread]
 	private static void Main(string[] args) {
@@ -40,6 +41,7 @@ internal static class Program {
 		throw new FileNotFoundException("找不到 mio.local.json");
 	}
 
+	/// <summary>托盘启动用到的最小配置项（仅需监听端口、状态目录和快捷入口路径）。</summary>
 	private sealed class TraySettings {
 		public string ListenUrl { get; init; } = "http://127.0.0.1:18765";
 		public string StateDirectory { get; init; } = "runtime";

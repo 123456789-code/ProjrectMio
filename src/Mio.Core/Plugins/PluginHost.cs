@@ -5,12 +5,14 @@ using Mio.Core.Storage;
 
 namespace Mio.Core.Plugins;
 
+/// <summary>传给通道插件的运行上下文，提供数据库访问、入站消息写入和通道配置。</summary>
 public sealed class ChannelContext(Database database, JsonObject settings) {
 	public Database Database { get; } = database;
 	public ChatRepository Inbound { get; } = new(database);
 	public JsonObject Settings { get; } = settings;
 }
 
+/// <summary>待发送到外部通道的出站消息。</summary>
 public sealed class OutboundMessage {
 	public required string MessageId { get; init; }
 	public required string ConversationId { get; init; }
@@ -19,6 +21,7 @@ public sealed class OutboundMessage {
 	public IReadOnlyList<Attachment> Attachments { get; init; } = [];
 }
 
+/// <summary>外部通道发信后的投递回执。</summary>
 public sealed class DeliveryReceipt(string status, string? platform_message_id, string meaning, string? error) {
 	public string Status { get; } = status;
 	public string? PlatformMessageId { get; } = platform_message_id;
@@ -26,6 +29,7 @@ public sealed class DeliveryReceipt(string status, string? platform_message_id, 
 	public string? Error { get; } = error;
 }
 
+/// <summary>通道插件的当前连接状态快照。</summary>
 public sealed class ChannelStatus(string state, string detail, DateTimeOffset? connected_at = null, string? last_error = null) {
 	public string State { get; } = state;
 	public string Detail { get; } = detail;
@@ -33,6 +37,7 @@ public sealed class ChannelStatus(string state, string detail, DateTimeOffset? c
 	public string? LastError { get; } = last_error;
 }
 
+/// <summary>外部通道插件接口（如 QQ、Telegram、Cloudflare Tunnel 等可插拔模块）。</summary>
 public interface IChannelPlugin {
 	string ChannelId { get; }
 	string ChannelType { get; }
@@ -44,6 +49,7 @@ public interface IChannelPlugin {
 	Task ReconnectAsync();
 }
 
+/// <summary>提供给大模型调用的工具描述定义。</summary>
 public sealed class ToolDefinition {
 	public required string Name { get; init; }
 	public required string Provider { get; init; }
@@ -54,12 +60,14 @@ public sealed class ToolDefinition {
 	public bool Enabled { get; init; } = true;
 }
 
+/// <summary>工具提供方接口，用于向模型暴露并执行一组工具。</summary>
 public interface IToolProvider {
 	string Name { get; }
 	IReadOnlyList<ToolDefinition> GetTools();
 	Task<JsonNode?> InvokeAsync(string name, JsonObject arguments, CancellationToken cancellation_token);
 }
 
+/// <summary>插件注册与管理中心，负责通道插件的启停与全部可用工具的路由分发。</summary>
 public sealed class PluginHost(IEnumerable<IChannelPlugin> channels, IEnumerable<IToolProvider> providers, ChannelContext context, RuntimeConfig config) {
 	private readonly Dictionary<string, IChannelPlugin> Channels = channels.ToDictionary(plugin => plugin.ChannelId);
 	private readonly ConcurrentDictionary<string, bool> Enabled = new();
@@ -95,11 +103,13 @@ public sealed class PluginHost(IEnumerable<IChannelPlugin> channels, IEnumerable
 		return AvailableProviders().SelectMany(provider => provider.GetTools());
 	}
 
+	/// <summary>按名称路由并执行当前已启用的工具。</summary>
 	public Task<JsonNode?> InvokeAsync(string name, JsonObject arguments, CancellationToken cancellation_token) {
 		IToolProvider provider = AvailableProviders().SingleOrDefault(candidate => candidate.GetTools().Any(tool => tool.Name == name && tool.Enabled)) ?? throw DomainError.Missing();
 		return provider.InvokeAsync(name, arguments, cancellation_token);
 	}
 
+	/// <summary>动态启用或停用指定通道插件，并把开关状态持久化到 kv_config。</summary>
 	public async Task SetAsync(string id, bool enabled, CancellationToken cancellation_token) {
 		IChannelPlugin plugin = Get(id);
 		await Lifecycle.WaitAsync(cancellation_token);

@@ -1,9 +1,11 @@
 ﻿using System.Security.Cryptography;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Mio.Core.Domain;
 
 namespace Mio.Core.Storage;
 
+/// <summary>待保存的上传文件包装，自动计算 SHA256 用于幂等和去重校验。</summary>
 public sealed class Upload(string name, string mime_type, byte[] data) {
 	public string Name { get; } = name;
 	public string MimeType { get; } = mime_type;
@@ -11,6 +13,7 @@ public sealed class Upload(string name, string mime_type, byte[] data) {
 	public string Hash { get; } = Convert.ToHexString(SHA256.HashData(data));
 }
 
+/// <summary>聊天消息与附件仓储，处理权限过滤、外部入站、分页检索及幂等发信。</summary>
 public sealed class ChatRepository(Database db) {
 	private const string VISIBLE = "($p0 IN ('owner','root') OR (kind='private' AND owner_person_id=$p1 AND $p0 IN ('trusted','guest')))";
 	private const string MESSAGE_FIELDS = "message_id,conversation_id,client_msg_id,sender_kind,sender_person_id,sender_display_name,source_channel,content_text,attachments_json,reply_to_message_id,trace_id,status,created_at";
@@ -19,13 +22,13 @@ public sealed class ChatRepository(Database db) {
 		return session.Count("SELECT count(*) FROM conversations WHERE conversation_id=$p2 AND " + VISIBLE, role, person_id, conversation_id) != 0;
 	}
 
+	/// <summary>写入外部通道收到的消息（按平台事件 ID 去重），并广播入站事件唤醒调度器。</summary>
 	public Message AppendInbound(string conversation_id, string channel_type, string channel_instance_id, string external_user_id, string display_name, string text, string? platform_event_id) {
 		bool created = false;
 		Message saved = db.Write(session => {
-			var repository = new Repository<Message>();
-			JsonObject? seen = session.One("SELECT message_id FROM messages WHERE source_channel=$p0 AND platform_event_id=$p1", channel_type, platform_event_id);
+			JsonObject? seen = session.One("SELECT * FROM messages WHERE source_channel=$p0 AND platform_event_id=$p1", channel_type, platform_event_id);
 			if (seen is not null) {
-				return repository.Get(session, seen.Required("message_id"))!;
+				return seen.Deserialize<Message>(Database.Json)!;
 			}
 			JsonObject conversation = session.One("SELECT isolation_scope_id FROM conversations WHERE conversation_id=$p0", conversation_id) ?? throw DomainError.Missing();
 			JsonObject? binding = session.One("SELECT person_id FROM channel_bindings WHERE channel_type=$p0 AND channel_instance_id=$p1 AND external_user_id=$p2 AND active=1", channel_type, channel_instance_id, external_user_id);
@@ -43,7 +46,10 @@ public sealed class ChatRepository(Database db) {
 				ContentText = text,
 				CreatedAt = now
 			};
-			repository.Insert(session, message);
+			session.Execute("""
+				INSERT INTO messages(message_id,conversation_id,isolation_scope_id,platform_event_id,sender_kind,sender_person_id,sender_external_id,sender_display_name,source_channel,content_text,attachments_json,status,created_at)
+				VALUES($p0,$p1,$p2,$p3,$p4,$p5,$p6,$p7,$p8,$p9,'[]',$p10,$p11)
+				""", message.MessageId, message.ConversationId, message.IsolationScopeId, message.PlatformEventId, message.SenderKind, message.SenderPersonId, message.SenderExternalId, message.SenderDisplayName, message.SourceChannel, message.ContentText, message.Status, message.CreatedAt);
 			created = true;
 			session.Execute("UPDATE conversations SET updated_at=$p1,last_message_at=$p1 WHERE conversation_id=$p0", conversation_id, now);
 			return message;
@@ -86,14 +92,15 @@ public sealed class ChatRepository(Database db) {
 		return row;
 	}
 
+	/// <summary>按游标分页查询或全文检索会话历史消息，并展开附件与投递状态。</summary>
 	public object History(string role, string? person_id, string conversation_id, string? before, int limit, string? query) {
 		using SqlSession session = db.Open();
 		if (!CanRead(session, role, person_id, conversation_id)) {
 			throw DomainError.Forbidden();
 		}
-		string search = string.IsNullOrWhiteSpace(query) ? "" : " AND rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH $p3)";
+		string search = string.IsNullOrWhiteSpace(query) ? "" : " AND (rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH $p3) OR instr(content_text,$p4)>0)";
 		string sql = "SELECT " + MESSAGE_FIELDS + " FROM messages WHERE conversation_id=$p0 AND ($p1 IS NULL OR (created_at,rowid)<(SELECT created_at,rowid FROM messages WHERE message_id=$p1 AND conversation_id=$p0))" + search + " ORDER BY created_at DESC,rowid DESC LIMIT $p2";
-		object?[] values = search.Length == 0 ? [conversation_id, before, limit + 1] : [conversation_id, before, limit + 1, "\"" + query!.Replace("\"", "\"\"") + "\""];
+		object?[] values = search.Length == 0 ? [conversation_id, before, limit + 1] : [conversation_id, before, limit + 1, "\"" + query!.Replace("\"", "\"\"") + "\"", query];
 		List<JsonObject> rows = session.Rows(sql, values);
 		bool more = rows.Count > limit;
 		if (more) {
@@ -103,6 +110,7 @@ public sealed class ChatRepository(Database db) {
 		return new { Items = rows.Select(row => Expand(session, row)).ToArray(), NextCursor = more ? rows[0]["message_id"] : null, HasMore = more };
 	}
 
+	/// <summary>Web 端发消息入口：校验权限与 client_msg_id 幂等性，并保存附件到磁盘。</summary>
 	public (JsonObject Message, bool Duplicate) Send(string role, string person_id, string conversation_id, string client_id, string text, string? reply, IReadOnlyList<string> references, IReadOnlyList<Upload> uploads) {
 		if (!Guid.TryParse(client_id, out _) || (text.Length > 20000) || (references.Count + uploads.Count > 8) || (string.IsNullOrWhiteSpace(text) && references.Count + uploads.Count == 0)) {
 			throw DomainError.Invalid("消息内容、附件数量或幂等键无效");

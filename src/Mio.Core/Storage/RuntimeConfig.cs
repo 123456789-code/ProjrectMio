@@ -3,6 +3,7 @@ using Mio.Core.Domain;
 
 namespace Mio.Core.Storage;
 
+/// <summary>可热更新的运行时配置读取与校验（存放在 kv_config 表中，未覆盖项回落到默认值）。</summary>
 public sealed class RuntimeConfig(Database db) {
 	private const string DEFAULTS = """
 		{
@@ -31,6 +32,7 @@ public sealed class RuntimeConfig(Database db) {
 		return result;
 	}
 
+	/// <summary>校验分组名、键名与值类型后，批量热更新运行时配置。</summary>
 	public JsonObject Patch(JsonObject patch) {
 		return db.Write(session => {
 			JsonObject defaults = JsonNode.Parse(DEFAULTS)!.AsObject();

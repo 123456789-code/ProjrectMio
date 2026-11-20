@@ -16,6 +16,7 @@ using Mio.Core.Storage;
 
 namespace Mio.Host;
 
+/// <summary>ASP.NET Core DataProtection 密钥库，把 Cookie 加密密钥持久化到 SQLite。</summary>
 internal sealed class KeyRepository(Database db) : IXmlRepository {
 	public IReadOnlyCollection<XElement> GetAllElements() {
 		using SqlSession session = db.Open();
@@ -28,6 +29,7 @@ internal sealed class KeyRepository(Database db) : IXmlRepository {
 	}
 }
 
+/// <summary>本机托盘与 MCP 桥接共用的随机通信密钥（启动时生成并限制仅当前用户可读）。</summary>
 public sealed class TraySecret {
 	private readonly byte[] Secret = Encoding.ASCII.GetBytes(Convert.ToHexString(RandomNumberGenerator.GetBytes(32)));
 	public string Text => Encoding.ASCII.GetString(Secret);
@@ -71,6 +73,7 @@ public sealed class TraySecret {
 	}
 }
 
+/// <summary>托盘一次性免密登录票据管理器（2 分钟有效、核销即删）。</summary>
 internal sealed class TrayTickets(Database db, TraySecret credential) {
 	public string Issue(string secret) {
 		if (!credential.Matches(secret)) {
@@ -92,19 +95,22 @@ internal sealed class TrayTickets(Database db, TraySecret credential) {
 	public Account Redeem(string ticket) {
 		return db.Write(session => {
 			JsonObject row = session.One("DELETE FROM kv_config WHERE key=$p0 AND updated_at>$p1 RETURNING value_json", TicketKey(ticket), db.Now) ?? throw DomainError.Forbidden();
-			Account? account = new Repository<Account>().Get(session, row.Required("value"));
+			Account? account = session.One("SELECT * FROM accounts WHERE account_id=$p0", row.Required("value"))?.Deserialize<Account>(Database.Json);
 			return account is { Role: "owner", Disabled: false } ? account : throw DomainError.Forbidden();
 		});
 	}
 }
 
+/// <summary>记录宿主优雅退出时的返回码（如 75 表示托盘需自动拉起重启）。</summary>
 internal sealed class HostControl {
 	public int ExitCode { get; set; }
 }
 
-internal sealed class ChannelLifetime(PluginHost plugins, TrayTickets tickets, SocketHub hub, ChatOrchestrator chat) : IHostedService {
+/// <summary>管理 WebSocket 中心、聊天调度器和全部通道插件随宿主一起启停。</summary>
+internal sealed class ChannelLifetime(PluginHost plugins, TraySecret secret, SocketHub hub, ChatOrchestrator chat) : IHostedService {
 	public async Task StartAsync(CancellationToken cancellation_token) {
-		_ = tickets;
+		// 触发 DI 在宿主启动时生成本机 tray.secret 文件。
+		_ = secret;
 		hub.Start();
 		chat.Start();
 		await plugins.StartAsync(cancellation_token);
@@ -117,6 +123,7 @@ internal sealed class ChannelLifetime(PluginHost plugins, TrayTickets tickets, S
 	}
 }
 
+/// <summary>后台定时循环，每 5 秒驱动一次记忆整理检查和自主意识调度。</summary>
 internal sealed class BackgroundLoops(MemoryConsolidator memory, InitiativeScheduler initiative, TimeProvider clock, ILogger<BackgroundLoops> log) : BackgroundService {
 	protected override Task ExecuteAsync(CancellationToken stopping_token) {
 		return Task.WhenAll(LoopAsync(memory.TickAsync, stopping_token), LoopAsync(initiative.TickAsync, stopping_token));
@@ -135,6 +142,7 @@ internal sealed class BackgroundLoops(MemoryConsolidator memory, InitiativeSched
 	}
 }
 
+/// <summary>向控制面板暴露的内核操作服务，负责可用性检查及安全重启。</summary>
 internal sealed class EngineControlService(IAgentEngine engine, ChatOrchestrator chat, MemoryConsolidator memory, InitiativeScheduler initiative) : IEngineControl {
 	public bool Ready => engine.Ready;
 
@@ -161,9 +169,11 @@ internal sealed class EngineControlService(IAgentEngine engine, ChatOrchestrator
 	}
 }
 
+/// <summary>按天滚动的 JSON 行日志写入器，输出到 runtime/logs/host.log 供管理台查看。</summary>
 internal sealed class HostLog(MioConfiguration configuration, TimeProvider clock) : ILoggerProvider {
 	private readonly Lock Sync = new();
 	private bool Disposed;
+	private TimeProvider Clock => clock;
 	private readonly string DirectoryPath = Path.GetFullPath(Path.Combine(configuration.StateDirectory, "logs"));
 	private string FilePath => Path.Combine(DirectoryPath, "host.log");
 
@@ -199,6 +209,7 @@ internal sealed class HostLog(MioConfiguration configuration, TimeProvider clock
 		}
 	}
 
+	/// <summary>HostLog 的单分类日志写入适配器。</summary>
 	private sealed class Writer(HostLog log, string category) : ILogger {
 		public IDisposable? BeginScope<TState>(TState state) where TState : notnull {
 			return null;
@@ -209,7 +220,7 @@ internal sealed class HostLog(MioConfiguration configuration, TimeProvider clock
 		}
 
 		public void Log<TState>(LogLevel log_level, EventId event_id, TState state, Exception? exception, Func<TState, Exception?, string> formatter) {
-			log.Append(JsonSerializer.Serialize(new { Timestamp = DateTime.UtcNow, Level = log_level.ToString(), Category = category, Message = formatter(state, exception), Exception = exception?.ToString() }, Database.Json));
+			log.Append(JsonSerializer.Serialize(new { Timestamp = log.Clock.GetUtcNow().UtcDateTime, Level = log_level.ToString(), Category = category, Message = formatter(state, exception), Exception = exception?.ToString() }, Database.Json));
 		}
 	}
 }

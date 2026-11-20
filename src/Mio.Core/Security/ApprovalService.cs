@@ -4,6 +4,7 @@ using Mio.Core.Storage;
 
 namespace Mio.Core.Security;
 
+/// <summary>工具权限审批服务，管理人工审批队列、超时过期以及管理员的限时自动批准窗口。</summary>
 public sealed class ApprovalService(Database db) {
 	public event Action<string, object>? Changed;
 
@@ -46,6 +47,7 @@ public sealed class ApprovalService(Database db) {
 		Changed?.Invoke("auto_approval.updated", new { ActiveWindow = (object?)null });
 	}
 
+	/// <summary>发起一条权限审批请求；若当前命中有效的自动批准窗口则直接自动放行。</summary>
 	public JsonObject Request(string? trace_id, string tool_name, JsonObject arguments, string reason, string scope_summary, bool external_readonly, DateTimeOffset expires_at) {
 		JsonObject approval = db.Write(session => {
 			JsonObject? window = Active(session);
@@ -59,6 +61,7 @@ public sealed class ApprovalService(Database db) {
 		return approval;
 	}
 
+	/// <summary>阻塞等待指定审批单被管理员处理或超时，返回是否允许执行。</summary>
 	public async Task<bool> WaitForResolutionAsync(string approval_id, CancellationToken token) {
 		var resolved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 		void OnChanged(string name, object data) {

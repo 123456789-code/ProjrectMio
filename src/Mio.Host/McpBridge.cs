@@ -9,10 +9,12 @@ using Mio.Core.Engine;
 
 namespace Mio.Host;
 
+/// <summary>MCP 工具桥接器：让 DSH 子进程通过标准输入输出转调宿主的本机 /internal/mcp 工具接口。</summary>
 internal sealed class McpBridge(MioConfiguration settings, TraySecret secret) {
 	private static readonly JsonSerializerOptions ProtocolJson = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 	private readonly ConcurrentDictionary<string, TurnRequest> Turns = new();
 
+	/// <summary>为指定回合生成传给 DSH 的 MCP 服务器启动配置。</summary>
 	public JsonObject Mount(TurnRequest turn) {
 		Turns[turn.TraceId] = turn;
 		string executable = Environment.ProcessPath!;
@@ -30,6 +32,7 @@ internal sealed class McpBridge(MioConfiguration settings, TraySecret secret) {
 		Turns.TryRemove(trace_id, out _);
 	}
 
+	/// <summary>处理来自本地 mcp-bridge 子进程的 JSON-RPC 工具列表与调用请求。</summary>
 	public async Task<IResult> HandleAsync(HttpContext ctx) {
 		Access.RequireLocal(ctx);
 		if (!secret.Matches(ctx.Request.Headers["X-Mio-Tray-Secret"].ToString()) || !Turns.TryGetValue(ctx.Request.Headers["X-Mio-Turn"].ToString(), out TurnRequest? turn)) {
@@ -63,6 +66,7 @@ internal sealed class McpBridge(MioConfiguration settings, TraySecret secret) {
 		return Results.Json(reply);
 	}
 
+	/// <summary>独立命令行子模式（Mio.Host mcp-bridge），把标准输入输出转发给本机 HTTP MCP 接口。</summary>
 	public static async Task<int> RunAsync() {
 		var endpoint = new Uri(Environment.GetEnvironmentVariable("MIO_MCP_URL")!);
 		if (!endpoint.IsLoopback) {

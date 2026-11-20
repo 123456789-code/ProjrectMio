@@ -248,8 +248,6 @@
     hasMore: false,
     loadingMore: false,
     mioState: { state: 'idle', detail: '' },
-    streamText: '',
-    streamTraceId: null,
     files: [],
     pendingClientMsgId: null,
     unreadApprovals: 0,
@@ -516,28 +514,7 @@
     if (event === 'mio.status') {
       if (!data?.conversation_id || data.conversation_id === S.convId) {
         S.mioState = { state: data.state || 'idle', detail: data.detail || '' };
-        if (data.state === 'idle') {
-          S.streamText = '';
-          S.streamTraceId = null;
-        }
         updateChatPresence();
-        renderStreamBubble();
-      }
-      return;
-    }
-
-    if (event === 'mio.stream_chunk') {
-      if (data?.kind && data.kind !== 'text') return;
-      if (data?.conversation_id === S.convId) {
-        if (data.trace_id && data.trace_id !== S.streamTraceId) {
-          S.streamTraceId = data.trace_id;
-          S.streamText = '';
-        }
-        if (data.chunk) S.streamText += data.chunk;
-        if (data.done) {
-          S.streamText = '';
-          S.streamTraceId = null;
-        }
         renderStreamBubble();
       }
       return;
@@ -554,10 +531,6 @@
         renderConvList();
       }
       if (cid === S.convId) {
-        if (msg.sender_kind === 'mio') {
-          S.streamText = '';
-          S.streamTraceId = null;
-        }
         upsertMessage(msg);
       }
       return;
@@ -656,8 +629,6 @@
     S.messages = [];
     S.nextCursor = null;
     S.hasMore = false;
-    S.streamText = '';
-    S.streamTraceId = null;
     S.pendingClientMsgId = null;
 
     const conv = S.conversations.find(c => c.conversation_id === id);
@@ -763,7 +734,7 @@
       ));
     }
 
-    if (S.messages.length === 0 && !S.streamText && S.mioState.state === 'idle') {
+    if (S.messages.length === 0 && S.mioState.state === 'idle') {
       const prompts = [
         '澪，今天过得怎么样？',
         '帮我看看 D:\\Fish 里最近有什么新东西',
@@ -908,20 +879,13 @@
 
   function renderStreamBubble(targetThread = $('#thread')) {
     const existing = $('.msg.stream', targetThread);
-    const active = S.streamText || (S.mioState.state && S.mioState.state !== 'idle' && S.mioState.state !== 'offline');
+    const active = S.mioState.state && S.mioState.state !== 'idle' && S.mioState.state !== 'offline';
     if (!active) {
       if (existing) existing.remove();
       return;
     }
     const near = isNearBottom();
-    const bubble = h('div', { class: 'bubble' });
-    if (S.streamText) {
-      const t = h('div', { class: 'text' });
-      renderMarkdownInto(t, S.streamText);
-      bubble.append(t);
-    } else {
-      bubble.append(h('div', { class: 'typing' }, h('i'), h('i'), h('i')));
-    }
+    const bubble = h('div', { class: 'bubble' }, h('div', { class: 'typing' }, h('i'), h('i'), h('i')));
     const statusText = S.mioState.detail || MIO_STATE_LABEL[S.mioState.state] || '思考中…';
     const node = h('div', { class: 'msg mio first last stream' },
       h('img', { class: 'avatar', src: '/assets/mio-avatar.jpg', alt: '' }),

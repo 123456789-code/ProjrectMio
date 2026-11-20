@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 
 namespace Mio.Tray;
 
+/// <summary>托盘左键弹出状态卡片，展示内核/通道实时状态及常用快捷操作。</summary>
 internal sealed class StatusPopupForm : Form {
 	private readonly Image? Avatar;
 	private readonly Label Subtitle = new();
@@ -180,6 +181,7 @@ internal sealed class StatusPopupForm : Form {
 		};
 	}
 
+	/// <summary>在屏幕右下角托盘附近切换弹窗显隐，并在打开时拉取最新运行状态。</summary>
 	internal async Task ToggleNearTrayAsync() {
 		if (Visible) {
 			Hide();

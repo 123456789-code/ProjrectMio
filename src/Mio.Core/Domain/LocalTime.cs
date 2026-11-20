@@ -3,11 +3,12 @@ using System.Text.Json.Nodes;
 
 namespace Mio.Core.Domain;
 
+/// <summary>时区本地化工具，负责把数据库里的 UTC 时间转成用户本地时间再交给前端或模型。</summary>
 public static class LocalTime {
 	private static readonly HashSet<string> TimeFields = new(StringComparer.Ordinal) {
-		"time", "created_at", "updated_at", "connected_at", "due_at", "last_message_at",
+		"time", "created_at", "updated_at", "connected_at", "due_at", "fired_at", "last_message_at",
 		"last_touched_at", "occurred_at", "last_reinforced_at", "valid_from", "valid_until",
-		"expires_at", "resolved_at", "starts_at", "triggered_at", "since"
+		"expires_at", "resolved_at", "starts_at", "started_at", "completed_at", "triggered_at", "since"
 	};
 
 	public static string Format(DateTimeOffset instant, TimeZoneInfo zone) {
@@ -36,6 +37,7 @@ public static class LocalTime {
 		return $"{Format(instant, zone)} ({Weekday(instant, zone)})";
 	}
 
+	/// <summary>递归遍历 JSON 树，把常见时间字段的值统一格式化成目标时区。</summary>
 	public static JsonNode? LocalizeTree(JsonNode? node, TimeZoneInfo zone) {
 		if (node is null) {
 			return null;

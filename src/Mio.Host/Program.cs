@@ -11,7 +11,6 @@ using Microsoft.Extensions.FileProviders;
 using Mio.Core;
 using Mio.Core.Chat;
 using Mio.Core.Tools;
-using Mio.Core.Migration;
 using Mio.Core.Memory;
 using Mio.Core.Initiative;
 using Mio.Core.Domain;
@@ -22,7 +21,9 @@ using Mio.Core.Storage;
 
 namespace Mio.Host;
 
+/// <summary>ProjectMio 宿主入口，支持常规 Web 服务运行、账号初始化与 MCP 桥接子命令。</summary>
 public partial class Program {
+	/// <summary>程序主入口：解析子命令、装配核心服务与引擎并启动 Web 宿主。</summary>
 	public static async Task<int> Main(string[] args) {
 		bool has_command = args.Length > 0 && !args[0].StartsWith('-');
 		string command = has_command ? args[0] : "run";
@@ -32,14 +33,6 @@ public partial class Program {
 		var builder = WebApplication.CreateBuilder(command == "run" ? (has_command ? args[1..] : args) : []);
 		builder.Logging.ClearProviders().AddJsonConsole();
 		builder.Configuration.AddJsonFile(Arg(args, "--tray-config") ?? "mio.local.json", optional: true).AddEnvironmentVariables().AddEnvironmentVariables("MIO_");
-		if (command == "import-fish") {
-			string source = Arg(args, "--source") ?? throw new ArgumentException("缺少 --source");
-			string state = builder.Configuration["StateDirectory"] ?? new MioConfiguration().StateDirectory;
-			FishAgentMigrator.CheckDestination(source, state);
-			var migrator = new FishAgentMigrator(new Database(state, TimeProvider.System));
-			Console.WriteLine(JsonSerializer.Serialize(migrator.Import(source), Database.Json));
-			return 0;
-		}
 		builder.WebHost.UseUrls(builder.Configuration["ListenUrl"] ?? new MioConfiguration().ListenUrl);
 		builder.Services.AddSingleton(services => services.GetRequiredService<IConfiguration>().Get<MioConfiguration>() ?? new MioConfiguration());
 		builder.Services.AddSingleton(TimeProvider.System);
@@ -116,7 +109,7 @@ public partial class Program {
 			return 0;
 		}
 		if (command != "run") {
-			Console.Error.WriteLine("Mio.Host init-root | init-owner [--username NAME] [--password PASSWORD] | import-fish --source DIR | run");
+			Console.Error.WriteLine("Mio.Host init-root | init-owner [--username NAME] [--password PASSWORD] | run");
 			return 1;
 		}
 		Configure(app);
@@ -172,6 +165,7 @@ public partial class Program {
 		}
 	}
 
+	/// <summary>配置 HTTP 中间件管线：异常处理、反代头、同源/Origin 校验、Cookie 鉴权与前端静态托管。</summary>
 	private static void Configure(WebApplication app) {
 		MioConfiguration settings = app.Services.GetRequiredService<MioConfiguration>();
 		app.Use(async (context, next) => {
@@ -237,6 +231,7 @@ public partial class Program {
 	}
 }
 
+/// <summary>HttpContext 访问控制扩展，负责读取当前登录身份、校验 session_epoch 和本机回环限制。</summary>
 internal static class Access {
 	public static string Role(this HttpContext context) {
 		return context.User.FindFirstValue(ClaimTypes.Role)!;
@@ -246,16 +241,8 @@ internal static class Access {
 		return context.User.FindFirstValue(ClaimTypes.NameIdentifier)!;
 	}
 
-	public static string Username(this HttpContext context, Database? db = null) {
-		string? name = context.User.FindFirstValue(ClaimTypes.Name);
-		if (!string.IsNullOrEmpty(name)) {
-			return name;
-		}
-		if (db is not null) {
-			using SqlSession session = db.Open();
-			return session.One("SELECT username FROM accounts WHERE account_id=$p0", context.AccountId())?.Optional("username") ?? context.Role();
-		}
-		return context.Role();
+	public static string Username(this HttpContext context) {
+		return context.User.FindFirstValue(ClaimTypes.Name)!;
 	}
 
 	public static string? PersonId(this HttpContext context) {
@@ -263,6 +250,9 @@ internal static class Access {
 	}
 
 	public static bool Current(Database db, ClaimsPrincipal user) {
+		if (string.IsNullOrEmpty(user.FindFirstValue(ClaimTypes.Name))) {
+			return false;
+		}
 		using SqlSession session = db.Open();
 		return session.Count("SELECT count(*) FROM accounts WHERE account_id=$p0 AND session_epoch=$p1 AND disabled=0", user.FindFirstValue(ClaimTypes.NameIdentifier), user.FindFirstValue("session_epoch")) == 1;
 	}

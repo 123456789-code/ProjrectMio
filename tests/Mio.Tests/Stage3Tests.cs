@@ -94,7 +94,7 @@ public sealed class Stage3Tests {
 		Assert.StartsWith("scope:consolidator:", Assert.Single(engine.Rotations));
 		Assert.Equal(2, engine.Inputs[0]["messages"]!.AsArray().Count);
 
-		engine.Output = "[[SILENT]]";
+		engine.Output = "";
 		async Task<JsonObject> InputAsync() {
 			await host.Services.GetRequiredService<InitiativeScheduler>().TriggerNowAsync(CancellationToken.None);
 			return engine.Inputs[^1];
@@ -152,7 +152,7 @@ public sealed class Stage3Tests {
 		Assert.Single(engine.Inputs[^1]["facts"]!.AsArray());
 		Assert.Equal(2, engine.Inputs[^1]["episodes"]!.AsArray().Count);
 		host.Clock.Instant = host.Clock.Instant.AddDays(20);
-		engine.Output = "[[SILENT]]";
+		engine.Output = "";
 		InitiativeScheduler scheduler = host.Services.GetRequiredService<InitiativeScheduler>();
 		await scheduler.TriggerNowAsync(CancellationToken.None);
 		JsonObject input = engine.Inputs[^1];
@@ -196,7 +196,7 @@ public sealed class Stage3Tests {
 		engine.Output = Output(facts: [disable]);
 		await memory.ConsolidateNowAsync(false, CancellationToken.None);
 		Assert.Equal("scope:owner", engine.Rotations[^1]);
-		engine.Output = "[[SILENT]]";
+		engine.Output = "";
 		await host.Services.GetRequiredService<InitiativeScheduler>().TriggerNowAsync(CancellationToken.None);
 		Assert.DoesNotContain("喜欢安静", engine.Inputs[^1].ToJsonString(TurnRequest.PromptJson));
 		Assert.Equal("active", session.One("SELECT state FROM memory_facts WHERE fact_id='other'")!.Required("state"));
@@ -238,7 +238,10 @@ public sealed class Stage3Tests {
 
 	[Fact]
 	public async Task InitiativeAndDueWakesDeliverAndRecordActualReceipts() {
-		var engine = new FakeEngine { Output = "问候" };
+		var engine = new FakeEngine {
+			Output = "",
+			Tools = (request, token) => request.InvokeAsync("send_message", new JsonObject { ["text"] = "问候" }, token)
+		};
 		var plugin = new PluginTests.SampleChannel();
 		await using TestHost host = Host(engine, plugin);
 		using HttpClient owner = await host.LoginAsync("owner");
@@ -276,7 +279,10 @@ public sealed class Stage3Tests {
 
 	[Fact]
 	public async Task QuietRhythmAndSoftCooldownResumeWithTimeOrOwnerReply() {
-		var engine = new FakeEngine { Output = "主动打招呼" };
+		var engine = new FakeEngine {
+			Output = "",
+			Tools = (request, token) => request.InvokeAsync("send_message", new JsonObject { ["text"] = "主动打招呼" }, token)
+		};
 		await using TestHost host = Host(engine);
 		host.CreateAccount("owner");
 		RuntimeConfig config = host.Services.GetRequiredService<RuntimeConfig>();

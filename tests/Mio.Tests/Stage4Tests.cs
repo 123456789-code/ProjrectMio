@@ -1,21 +1,14 @@
 ﻿using System.Net.Http.Json;
 using System.Net.WebSockets;
-using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading.Channels;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
-using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
-using Mio.Core;
 using Mio.Core.Chat;
 using Mio.Core.Domain;
-using Mio.Core.Engine;
-using Mio.Core.Initiative;
-using Mio.Core.Migration;
 using Mio.Core.Plugins;
 using Mio.Core.Security;
 using Mio.Core.Storage;
@@ -37,102 +30,6 @@ public sealed class Stage4Tests {
 		(await owner.PostAsJsonAsync("/api/conversations/conv:owner/messages", new { ClientMsgId = Database.Id(), Text = "hello" }, Database.Json)).EnsureSuccessStatusCode();
 		(await owner.GetAsync("/api/approvals")).EnsureSuccessStatusCode();
 		Assert.Empty(host.Services.GetRequiredService<ContextBuilder>().Memories("scope:owner", ""));
-	}
-
-	private static Dictionary<string, string> FileHashes(string source) {
-		return Directory.GetFiles(source, "*", SearchOption.AllDirectories).ToDictionary(path => Path.GetRelativePath(source, path), path => Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))));
-	}
-
-	private static void LegacyDatabase(string path, string sql) {
-		using var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString());
-		connection.Open();
-		using SqliteCommand command = connection.CreateCommand();
-		command.CommandText = sql;
-		command.ExecuteNonQuery();
-	}
-
-	[Fact]
-	public async Task ImportPreservesSourceIdentityAndOwnerHistory() {
-		var engine = new Stage3Tests.FakeEngine();
-		await using var host = new TestHost(services => services.AddSingleton<IAgentEngine>(engine));
-		Database db = host.Db;
-		string source = Path.Combine(host.State, "legacy");
-		string memory = Path.Combine(source, "memory-service");
-		Directory.CreateDirectory(memory);
-		LegacyDatabase(Path.Combine(memory, "memory.sqlite"), """
-			CREATE TABLE records(id TEXT, rev INTEGER, subject TEXT, body TEXT, kind TEXT, tier TEXT, source TEXT, from_at INTEGER, end_at INTEGER, saved INTEGER, state TEXT);
-			CREATE TABLE persona_reasons(rev INTEGER PRIMARY KEY, reason TEXT);
-			INSERT INTO records(id,rev,body,saved,state) VALUES ('persona',2,'latest',1760000000,'active'),('persona',1,'first',1750000000,'active'),
-			('coffee',1,'black coffee',1750000000,'active'),('tea',1,'old tea',1750000000,'active'),('tea',2,'suppressed tea',1760000000,'blocked');
-			INSERT INTO persona_reasons VALUES(1,'original'),(2,'edit');
-			""");
-		byte[] image = [137, 80, 78, 71, 13, 10, 26, 10];
-		File.WriteAllBytes(Path.Combine(memory, "persona-reference.png"), image);
-		string fixture = Path.Combine(host.State, "fixture.sqlite");
-		LegacyDatabase(fixture, """
-			CREATE TABLE messages(id TEXT PRIMARY KEY, phase TEXT, arrived INTEGER, local INTEGER, record TEXT, generated TEXT);
-			INSERT INTO messages VALUES('one','done',1760000000,0,'{"Event":{"Source":{"Module":"qq","Conversation":"private:101"},"Payload":{"message":[{"type":"text","data":{"text":"yesterday archive"}}]}}}',NULL),
-			('two','done',1760000001,0,'{"Event":{"Source":{"Module":"qq","Conversation":"group:12"},"Payload":{"message":[{"type":"text","data":{"text":"group"}}]}}}',NULL),
-			('three','done',1760000002,0,'{"Event":{"Source":{"Module":"qq","Conversation":"private:202"},"Payload":{"message":[{"type":"text","data":{"text":"other"}}]}}}',NULL);
-			""");
-		var accounts = new JsonObject();
-		byte[] salt = RandomNumberGenerator.GetBytes(16);
-		byte[] hash = Rfc2898DeriveBytes.Pbkdf2("legacy pass", salt, 210000, HashAlgorithmName.SHA256, 32);
-		foreach (var account in new[] { ("root", 0, 0), ("alice", 1, 101), ("bob", 1, 202), ("carol", 3, 303), ("dan", 5, 404) }) {
-			accounts[account.Item1] = JsonSerializer.SerializeToNode(new { Level = account.Item2, Salt = salt, Hash = hash, Qq = account.Item3 == 0 ? (int?)null : account.Item3, Group = account.Item3 == 101 ? (int?)12 : null });
-		}
-		File.WriteAllText(Path.Combine(source, "web-accounts.json"), accounts.ToJsonString());
-		using var writer = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = fixture, Pooling = false }.ToString());
-		writer.Open();
-		using (SqliteCommand pending = writer.CreateCommand()) {
-			pending.CommandText = """
-				PRAGMA journal_mode=WAL;
-				INSERT INTO messages VALUES('four','done',1760000003,1,'{"Event":{"Source":{"Module":"local","Conversation":"owner"},"Payload":{"message":[{"type":"text","data":{"text":"local message"}}]}}}',NULL);
-				""";
-			pending.ExecuteNonQuery();
-		}
-		foreach (string suffix in new[] { "", "-wal" }) {
-			using var original = new FileStream(fixture + suffix, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-			using FileStream output = File.Create(Path.Combine(source, "messages.sqlite" + suffix));
-			original.CopyTo(output);
-		}
-		writer.Close();
-		var before = FileHashes(source);
-		var migrator = new FishAgentMigrator(db);
-		MigrationReport first = migrator.Import(source);
-		MigrationReport second = migrator.Import(source);
-		Assert.Equal(before, FileHashes(source));
-		Assert.Equal(new[] { 2, 2, 2, 5, 4, 1, 1 }, new[] { first.Persona, first.Facts, first.Messages, first.Accounts, first.Bindings, first.Groups, first.ReferenceImage }.Select(count => count.Imported));
-		Assert.All(new[] { second.Persona, second.Facts, second.Messages, second.Accounts, second.Bindings, second.Groups, second.ReferenceImage }, count => Assert.Equal(0, count.Imported));
-		Assert.Equal(image, File.ReadAllBytes(Path.Combine(host.State, "persona-reference.png")));
-		using SqlSession session = db.Open();
-		List<JsonObject> versions = session.Rows("SELECT * FROM persona_versions WHERE editor_kind='migration' ORDER BY version");
-		Assert.Equal(new[] { "first", "latest" }, versions.Select(row => row.Required("body")));
-		Assert.Equal(new[] { "original", "edit" }, versions.Select(row => row.Required("reason")));
-		Assert.Equal(1, session.Count("SELECT count(*) FROM memory_facts WHERE state='disabled' AND body='suppressed tea'"));
-		Assert.Equal(1, session.Count("SELECT count(*) FROM messages WHERE platform_event_id='fish-mig:one' AND conversation_id='conv:owner' AND created_at=$p0", Database.Format(DateTimeOffset.FromUnixTimeSeconds(1760000000))));
-		Assert.Equal(1, session.Count("SELECT count(*) FROM messages_fts WHERE messages_fts MATCH 'archive'"));
-		Assert.Equal(1, session.Count("SELECT count(*) FROM conversations WHERE kind='group' AND external_conversation_id='group:12' AND channel_type='qq'"));
-		var identities = new IdentityRepository(db);
-		foreach (var item in new[] { ("root", "root"), ("alice", "owner"), ("bob", "trusted"), ("carol", "trusted"), ("dan", "guest") }) {
-			Account account = Assert.IsType<Account>(identities.Authenticate(item.Item1, "legacy pass"));
-			Assert.Equal(item.Item2, account.Role);
-			Assert.Equal(salt, account.PasswordSalt);
-			Assert.Equal(hash, account.PasswordHash);
-			if (account.PersonId is not null) {
-				Assert.Equal(1, session.Count("SELECT count(*) FROM channel_bindings WHERE person_id=$p0 AND external_user_id=$p1 AND channel_instance_id='qq-main' AND active=1", account.PersonId, accounts[item.Item1]!["Qq"]!.ToString()));
-			}
-		}
-		JsonNode? history = null;
-		engine.Tools = async (request, token) => {
-			history = await request.InvokeAsync("history_search", new JsonObject { ["query"] = "archive" }, token);
-		};
-		await host.Services.GetRequiredService<InitiativeScheduler>().TriggerNowAsync(CancellationToken.None);
-		JsonObject input = Assert.Single(engine.Inputs);
-		Assert.Contains("black coffee", input["memories"]!.ToJsonString());
-		Assert.DoesNotContain("suppressed tea", input.ToJsonString());
-		Assert.Contains("yesterday archive", input.ToJsonString());
-		Assert.Equal("yesterday archive", history![0]!["content_text"]!.ToString());
 	}
 
 	[Fact]

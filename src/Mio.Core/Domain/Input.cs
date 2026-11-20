@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 
 namespace Mio.Core.Domain;
 
+/// <summary>统一业务异常，携带 HTTP 状态码、错误码和给前端看的人话提示。</summary>
 public sealed class DomainError(int status, string code, string message) : Exception(message) {
 	public int Status { get; } = status;
 	public string Code { get; } = code;
@@ -24,6 +25,7 @@ public sealed class DomainError(int status, string code, string message) : Excep
 	}
 }
 
+/// <summary>JsonObject 入参校验与字段提取扩展方法，缺参或类型不对时直接抛 DomainError。</summary>
 public static class Input {
 	public static string Required(this JsonObject body, string key) {
 		return body.Optional(key) is string value && value.Length > 0 ? value : throw DomainError.Invalid($"缺少 {key}");

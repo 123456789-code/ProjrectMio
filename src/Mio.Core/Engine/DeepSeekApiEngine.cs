@@ -9,12 +9,15 @@ using Mio.Core.Storage;
 
 namespace Mio.Core.Engine;
 
+/// <summary>直连 DeepSeek Chat Completions API 的引擎实现，按隔离域在内存维护对话历史并支持流式工具调用。</summary>
 public sealed class DeepSeekApiEngine(EngineOptions options, HttpClient client) : IAgentEngine {
+	/// <summary>按隔离域缓存在内存中的对话消息历史。</summary>
 	private sealed class History {
 		public string Id { get; } = Database.Id();
 		public JsonArray Messages { get; set; } = [];
 	}
 
+	/// <summary>SSE 流式响应期间拼装中的工具调用片段。</summary>
 	private sealed class PendingCall {
 		public string Id { get; set; } = "";
 		public StringBuilder Name { get; } = new();
@@ -37,6 +40,7 @@ public sealed class DeepSeekApiEngine(EngineOptions options, HttpClient client) 
 		return Task.CompletedTask;
 	}
 
+	/// <summary>通过 SSE 流式请求大模型并循环处理工具调用，直到模型给出最终回复。</summary>
 	public async Task<TurnResult> RunTurnAsync(TurnRequest request, CancellationToken token) {
 		History history = Histories.GetOrAdd(request.Scope, _ => new History());
 		JsonArray messages = history.Messages.DeepClone().AsArray();
@@ -75,11 +79,11 @@ public sealed class DeepSeekApiEngine(EngineOptions options, HttpClient client) 
 				stop = (string?)choice["finish_reason"] ?? stop;
 				if ((string?)delta?["reasoning_content"] is string thought) {
 					reasoning.Append(thought);
-					request.Stream(new("thought", thought));
+					request.Stream?.Invoke(new("thought", thought));
 				}
 				if ((string?)delta?["content"] is string part) {
 					text.Append(part);
-					request.Stream(new("text", part));
+					request.Stream?.Invoke(new("text", part));
 				}
 				foreach (JsonNode? fragment in delta?["tool_calls"]?.AsArray() ?? []) {
 					int index = (int)fragment!["index"]!;
@@ -105,7 +109,9 @@ public sealed class DeepSeekApiEngine(EngineOptions options, HttpClient client) 
 			}
 			assistant["tool_calls"] = JsonSerializer.SerializeToNode(calls.Values.Select(item => new { item.Id, Type = "function", Function = new { Name = item.Name.ToString(), Arguments = item.Arguments.ToString() } }), Database.Json);
 			foreach (PendingCall item in calls.Values) {
-				JsonNode? result = await request.InvokeAsync(item.Name.ToString(), JsonNode.Parse(item.Arguments.ToString())!.AsObject(), token);
+				string raw_args = item.Arguments.ToString();
+				JsonObject parsed_args = string.IsNullOrWhiteSpace(raw_args) ? new JsonObject() : JsonNode.Parse(raw_args)!.AsObject();
+				JsonNode? result = await request.InvokeAsync(item.Name.ToString(), parsed_args, token);
 				messages.Add(new JsonObject { ["role"] = "tool", ["tool_call_id"] = item.Id, ["content"] = result?.ToJsonString(TurnRequest.PromptJson) ?? "null" });
 			}
 		}

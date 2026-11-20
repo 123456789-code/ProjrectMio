@@ -230,7 +230,6 @@
 | `message.created` | 有权看该会话的连接 | `{ "conversation_id": "...", "message": { ... } }` |
 | `message.updated` | 有权看该会话的连接 | `{ "conversation_id": "...", "message_id": "...", "status": "sent", "deliveries": [...] }` |
 | `mio.status` | 有权看该会话的连接 | `{ "conversation_id": "...", "state": "thinking\|tool_running\|waiting_approval\|idle", "detail": "正在翻阅历史档案...", "trace_id": "..." }` |
-| `mio.stream_chunk` | 有权看该会话的连接 | `{ "conversation_id": "...", "trace_id": "...", "chunk": "文字片段", "done": false }` |
 | `delivery.updated` | `owner` / `root` / 相关会话 | `{ "delivery_id": "...", "message_id": "...", "channel_type": "qq", "status": "accepted\|failed\|queued", "meaning": "...", "error_message": null }` |
 | `approval.requested` | `owner` / `root` | 完整 `Approval` 对象（前端立刻弹窗提醒） |
 | `approval.resolved` | `owner` / `root` | `{ "approval_id": "...", "status": "approved\|denied\|auto_approved\|expired", "resolved_at": "..." }` |

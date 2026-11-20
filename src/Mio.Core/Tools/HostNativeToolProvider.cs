@@ -8,6 +8,7 @@ using Mio.Core.Storage;
 
 namespace Mio.Core.Tools;
 
+/// <summary>工具提供方抽象基类，内置简洁的参数 Schema 定义辅助方法。</summary>
 public abstract class ToolProvider : IToolProvider {
 	public abstract string Name { get; }
 	public abstract IReadOnlyList<ToolDefinition> GetTools();
@@ -27,7 +28,8 @@ public abstract class ToolProvider : IToolProvider {
 	}
 }
 
-public sealed class HostNativeToolProvider(Database db, RuntimeConfig config, ContextBuilder builder, MioConfiguration settings, TimeZoneInfo zone) : ToolProvider {
+/// <summary>宿主原生核心工具集，提供发消息、查联系人、翻历史、记忆事实、改人格、管兴趣点与提醒等能力。</summary>
+public sealed class HostNativeToolProvider(Database db, RuntimeConfig config, ContextBuilder builder, MioConfiguration settings, TimeZoneInfo zone, AuditService audit) : ToolProvider {
 	public override string Name => "mio-core";
 	public override IReadOnlyList<ToolDefinition> GetTools() {
 		return [
@@ -47,6 +49,7 @@ public sealed class HostNativeToolProvider(Database db, RuntimeConfig config, Co
 		return LocalTime.LocalizeTree(result, zone);
 	}
 
+	/// <summary>根据工具名分发执行原生能力，并对返回结果做本地时区转换。</summary>
 	private async Task<JsonNode?> DispatchAsync(string name, JsonObject arguments, CancellationToken cancellation_token) {
 		TurnContext turn = TurnContext.Current;
 		using SqlSession session = db.Open();
@@ -85,7 +88,7 @@ public sealed class HostNativeToolProvider(Database db, RuntimeConfig config, Co
 			if (action is "disable" or "supersede") {
 				await turn.Engine.RotateScopeAsync(turn.Scope, cancellation_token);
 			}
-			new AuditService(db).RecordMio("memory.fact." + action, "fact", fact.Optional("fact_id"), $"澪更新精确事实：{fact.Optional("subject")}", new JsonObject { ["action"] = action, ["scope"] = turn.Scope, ["subject"] = fact.Optional("subject") });
+			audit.RecordMio("memory.fact." + action, "fact", fact.Optional("fact_id"), $"澪更新精确事实：{fact.Optional("subject")}", new JsonObject { ["action"] = action, ["scope"] = turn.Scope, ["subject"] = fact.Optional("subject") });
 			return fact;
 		case "persona_update":
 			JsonObject persona = db.Write(writer => {
@@ -104,7 +107,7 @@ public sealed class HostNativeToolProvider(Database db, RuntimeConfig config, Co
 				}
 				return writer.One("INSERT INTO persona_versions(body,editor_kind,editor_username,reason,parent_version,created_at) VALUES($p0,'mio','御坂澪',$p1,$p2,$p3) RETURNING *", body, arguments.Required("reason"), previous?["version"], db.Now)!;
 			});
-			new AuditService(db).RecordMio("persona.update", "persona", persona["version"]?.ToString(), $"澪自主修订人格至 v{persona["version"]}：{arguments.Required("reason")}", new JsonObject { ["mode"] = arguments.Required("mode"), ["version"] = persona["version"]?.DeepClone(), ["reason"] = arguments.Required("reason") });
+			audit.RecordMio("persona.update", "persona", persona["version"]?.ToString(), $"澪自主修订人格至 v{persona["version"]}：{arguments.Required("reason")}", new JsonObject { ["mode"] = arguments.Required("mode"), ["version"] = persona["version"]?.DeepClone(), ["reason"] = arguments.Required("reason") });
 			return persona;
 		case "thought_note":
 			string note = arguments.Optional("body") ?? "";
@@ -115,7 +118,7 @@ public sealed class HostNativeToolProvider(Database db, RuntimeConfig config, Co
 		case "poi_manage":
 			JsonNode? poi_result = Poi(session, arguments);
 			if (action is "upsert" or "status" or "delete") {
-				new AuditService(db).RecordMio("poi." + action, "poi", poi_result?["poi_id"]?.ToString() ?? arguments.Optional("poi_id"), $"澪维护兴趣点 ({action})：{poi_result?["title"] ?? arguments.Optional("title")}", arguments);
+				audit.RecordMio("poi." + action, "poi", poi_result?["poi_id"]?.ToString() ?? arguments.Optional("poi_id"), $"澪维护兴趣点 ({action})：{poi_result?["title"] ?? arguments.Optional("title")}", arguments);
 			}
 			return poi_result;
 		case "schedule_wake":
@@ -126,13 +129,13 @@ public sealed class HostNativeToolProvider(Database db, RuntimeConfig config, Co
 				_ => throw DomainError.Invalid("未知提醒操作")
 			};
 			if (action is "create" or "cancel") {
-				new AuditService(db).RecordMio("reminder." + action, "reminder", wake?["reminder_id"]?.ToString(), $"澪{action}提醒：{wake?["topic"] ?? arguments.Optional("topic")}", arguments);
+				audit.RecordMio("reminder." + action, "reminder", wake?["reminder_id"]?.ToString(), $"澪{action}提醒：{wake?["topic"] ?? arguments.Optional("topic")}", arguments);
 			}
 			return wake;
 		case "quiet_until":
 			string at = arguments.Required("at");
 			JsonNode? quiet = config.Patch(new JsonObject { ["initiative"] = new JsonObject { ["quiet_until"] = at == "clear" ? null : Time(at) } })["initiative"]!["quiet_until"]?.DeepClone();
-			new AuditService(db).RecordMio("config.quiet_until", "config", "initiative.quiet_until", $"澪设置静音时间：{at}", new JsonObject { ["at"] = at, ["resolved"] = quiet?.DeepClone() });
+			audit.RecordMio("config.quiet_until", "config", "initiative.quiet_until", $"澪设置静音时间：{at}", new JsonObject { ["at"] = at, ["resolved"] = quiet?.DeepClone() });
 			return quiet is JsonValue qv && qv.TryGetValue(out string? qiso) ? JsonValue.Create(LocalTime.Format(qiso, zone)) : quiet;
 		case "runtime_status":
 			DateTimeOffset now = db.Clock.GetUtcNow();
@@ -146,15 +149,9 @@ public sealed class HostNativeToolProvider(Database db, RuntimeConfig config, Co
 				Queues = session.One("SELECT (SELECT count(*) FROM messages WHERE status='queued') AS messages,(SELECT count(*) FROM deliveries WHERE status='queued') AS deliveries,(SELECT count(*) FROM approvals WHERE status='pending') AS approvals,(SELECT count(*) FROM reminders WHERE status='pending') AS reminders")
 			}, Database.Json);
 		case "persona_reference_image":
-			string? path = new[] {
-				Path.Combine(db.DirectoryPath, "persona-reference.png"),
-				Path.Combine(db.DirectoryPath, "mio-full.jpg"),
-				Path.Combine(Path.GetDirectoryName(Path.GetFullPath(settings.WebDistPath))!, "assets", "mio-full.jpg")
-			}.FirstOrDefault(File.Exists);
-			if (path is null) {
+			if (settings.FindReferenceImage(db.DirectoryPath) is not (string path, string mime)) {
 				return null;
 			}
-			string mime = Path.GetExtension(path).Equals(".png", StringComparison.OrdinalIgnoreCase) ? "image/png" : "image/jpeg";
 			return new JsonObject { ["type"] = "image", ["mimeType"] = mime, ["data"] = Convert.ToBase64String(await File.ReadAllBytesAsync(path, cancellation_token)) };
 		default:
 			throw DomainError.Missing();
@@ -212,6 +209,7 @@ public sealed class HostNativeToolProvider(Database db, RuntimeConfig config, Co
 		}
 	}
 
+	/// <summary>将模型发出的消息写入数据库，并按来源通道或主动同步配置路由投递到外部插件。</summary>
 	private async Task<JsonObject> SendAsync(TurnContext turn, JsonObject args, CancellationToken token) {
 		string text = args.Required("text");
 		string message_id = Database.Id();
@@ -280,7 +278,7 @@ public sealed class HostNativeToolProvider(Database db, RuntimeConfig config, Co
 			}
 			JsonObject updated = session.One("UPDATE deliveries SET status=$p1,platform_message_id=$p2,meaning=$p3,error_message=$p4,attempt_count=1,updated_at=$p5 WHERE delivery_id=$p0 RETURNING *", delivery["delivery_id"], result.Status, result.PlatformMessageId, result.Meaning, result.Error, db.Now)!;
 			deliveries[i] = updated;
-			turn.Sink.ConversationEvent("delivery.updated", conversation_id, updated, true);
+			turn.Sink.ConversationEvent("delivery.updated", conversation_id, updated);
 		}
 		turn.Sink.ConversationEvent("message.updated", conversation_id, new { ConversationId = conversation_id, MessageId = message_id, Status = "sent", Deliveries = deliveries });
 		return receipt.DeepClone().AsObject();

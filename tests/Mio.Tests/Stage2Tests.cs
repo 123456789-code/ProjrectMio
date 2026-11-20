@@ -70,11 +70,15 @@ public sealed class Stage2Tests {
 	}
 
 	[Fact]
-	public async Task NaturalChatSendsPlainTextMultipleBubblesAndSilence() {
+	public async Task NaturalChatSendsViaToolOnlyAndTreatsPlainTextAsSilent() {
 		var engine = new FakeEngine();
 		await using TestHost host = Host(engine);
 		using HttpClient owner = await host.LoginAsync("owner");
-		await SendAsync(owner, "plain");
+		engine.Scripts.Enqueue(async (request, _, token) => {
+			await request.InvokeAsync("send_message", new JsonObject { ["text"] = "single reply" }, token);
+			return new("ignored plain text", "end_turn");
+		});
+		await SendAsync(owner, "single");
 		await TracesAsync(host, 1);
 		engine.Scripts.Enqueue(async (request, _, token) => {
 			foreach (string text in new[] { "first", "second" }) {
@@ -84,13 +88,13 @@ public sealed class Stage2Tests {
 		});
 		await SendAsync(owner, "multiple");
 		await TracesAsync(host, 2);
-		engine.Scripts.Enqueue((_, _, _) => Task.FromResult(new TurnResult("[[SILENT]]", "end_turn")));
+		engine.Scripts.Enqueue((_, _, _) => Task.FromResult(new TurnResult("internal thought without send_message", "end_turn")));
 		await SendAsync(owner, "silence");
 		List<JsonObject> rows = await TracesAsync(host, 3);
 		Assert.Equal(2, rows[1]["tool_calls"]!.AsArray().Count);
 		Assert.Empty(rows[2]["output_messages"]!.AsArray());
 		using SqlSession session = host.Db.Open();
-		Assert.Equal(["plain reply", "first", "second"], session.Rows("SELECT content_text FROM messages WHERE sender_kind='mio' ORDER BY rowid").Select(row => row.Required("content_text")));
+		Assert.Equal(["single reply", "first", "second"], session.Rows("SELECT content_text FROM messages WHERE sender_kind='mio' ORDER BY rowid").Select(row => row.Required("content_text")));
 	}
 
 	[Fact]
@@ -246,8 +250,8 @@ public sealed class Stage2Tests {
 			Assert.Equal("/v1/chat/completions", request.RequestUri!.AbsolutePath);
 			Requests.Add((await request.Content!.ReadFromJsonAsync<JsonObject>(cancellation_token))!);
 			string data = Requests.Count == 1 ? """
-				data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"lookup","arguments":"{"}}]}}]}
-				data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]},"finish_reason":"tool_calls"}]}
+				data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"lookup","arguments":""}}]}}]}
+				data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":""}}]},"finish_reason":"tool_calls"}]}
 				""" : """
 				data: {"choices":[{"delta":{"content":"hello "}}]}
 				data: {"choices":[{"delta":{"content":"there"},"finish_reason":"stop"}]}

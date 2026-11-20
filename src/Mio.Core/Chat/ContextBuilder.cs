@@ -1,4 +1,5 @@
-﻿using System.Text.Json;
+﻿using System.Globalization;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Mio.Core.Domain;
 using Mio.Core.Engine;
@@ -7,11 +8,13 @@ using Mio.Core.Storage;
 
 namespace Mio.Core.Chat;
 
+/// <summary>实时事件推送接口，解耦 Core 层与 WebSocket 广播中心。</summary>
 public interface IRealtimeSink {
 	void AdminEvent(string name, object data);
-	void ConversationEvent(string name, string conversation_id, object data, bool include_root = false);
+	void ConversationEvent(string name, string conversation_id, object data);
 }
 
+/// <summary>当前正在执行的模型回合上下文，通过 AsyncLocal 传给原生工具读取当前会话与插件宿主。</summary>
 public sealed class TurnContext(string trace_id, JsonObject conversation, JsonArray messages, PluginHost plugins, IAgentEngine engine, IRealtimeSink sink) {
 	internal static readonly AsyncLocal<TurnContext?> Ambient = new();
 	public static TurnContext Current => Ambient.Value ?? throw new InvalidOperationException("工具需要活动回合");
@@ -28,7 +31,18 @@ public sealed class TurnContext(string trace_id, JsonObject conversation, JsonAr
 	public JsonArray Calls { get; } = [];
 }
 
+/// <summary>上下文组装器，按隔离域检索衰减后的 L2/L3 记忆并拼装喂给模型的 JSON 输入。</summary>
 public sealed class ContextBuilder(Database db, TimeZoneInfo zone) {
+	/// <summary>按当前时间与半衰期计算单条情景记忆的清晰度及所处层级（vivid/hazy/faint，衰减殆尽返回 null）。</summary>
+	public static (double Clarity, string? Tier) EvaluateEpisode(JsonObject episode, TimeProvider clock, JsonNode thresholds) {
+		double days = Math.Max(0, (clock.GetUtcNow() - DateTimeOffset.Parse(episode.Required("last_reinforced_at"), CultureInfo.InvariantCulture)).TotalDays);
+		double half_life = (double)episode["half_life_days"]! * (1 + (0.5 * (long)episode["reinforce_count"]!));
+		double clarity = (bool)episode["pinned"]! ? 1 : Math.Clamp((double)episode["base_clarity"]! * Math.Pow(0.5, days / half_life), 0, 1);
+		string? tier = clarity >= (double)thresholds["vivid_threshold"]! ? "vivid" : clarity >= (double)thresholds["hazy_threshold"]! ? "hazy" : clarity >= (double)thresholds["faint_threshold"]! ? "faint" : null;
+		return (clarity, tier);
+	}
+
+	/// <summary>检索当前隔离域的可用情景记忆与有效事实，按时间半衰期计算清晰度并排序截断。</summary>
 	public JsonArray Memories(string scope, string query, int episode_limit = 8, int fact_limit = 20, bool filter = false) {
 		return Memories(scope, query, episode_limit, fact_limit, filter, null);
 	}
@@ -38,10 +52,7 @@ public sealed class ContextBuilder(Database db, TimeZoneInfo zone) {
 		JsonNode thresholds = RuntimeConfig.Read(session)["memory"]!;
 		var ranked = new List<(double Score, JsonObject Memory)>();
 		foreach (JsonObject episode in session.Rows("SELECT * FROM memory_episodes WHERE audience_scope=$p0 ORDER BY last_reinforced_at DESC", scope)) {
-			double days = Math.Max(0, (db.Clock.GetUtcNow() - DateTimeOffset.Parse(episode.Required("last_reinforced_at"))).TotalDays);
-			double half_life = (double)episode["half_life_days"]! * (1 + 0.5 * (int)episode["reinforce_count"]!);
-			double clarity = (bool)episode["pinned"]! ? 1 : Math.Clamp((double)episode["base_clarity"]! * Math.Pow(0.5, days / half_life), 0, 1);
-			string? tier = clarity >= (double)thresholds["vivid_threshold"]! ? "vivid" : clarity >= (double)thresholds["hazy_threshold"]! ? "hazy" : clarity >= (double)thresholds["faint_threshold"]! ? "faint" : null;
+			(double clarity, string? tier) = EvaluateEpisode(episode, db.Clock, thresholds);
 			bool disabled = (bool)episode["disabled"]!;
 			if (archive_only is not null && (disabled || tier != "vivid")) {
 				archive_only.UnionWith(episode.Strings("source_message_ids"));
@@ -79,6 +90,7 @@ public sealed class ContextBuilder(Database db, TimeZoneInfo zone) {
 		return memories;
 	}
 
+	/// <summary>构建单回合的模型输入 JSON（含人格、发言人、近期窗口、记忆与已发送回执）并写入 trace。</summary>
 	public JsonObject Build(TurnContext turn, IReadOnlyList<ToolDefinition> tools, string session_id, bool fresh, JsonArray receipts) {
 		using SqlSession session = db.Open();
 		JsonObject? persona = session.One("SELECT version,body FROM persona_versions ORDER BY version DESC LIMIT 1");
@@ -92,7 +104,7 @@ public sealed class ContextBuilder(Database db, TimeZoneInfo zone) {
 		var input = new JsonObject {
 			["speaker"] = speaker, ["time"] = LocalTime.Format(now, zone), ["time_weekday"] = LocalTime.Weekday(now, zone), ["timezone"] = zone.Id, ["source_channel"] = latest.Optional("source_channel"),
 			["participants"] = new JsonArray([.. session.Rows("SELECT DISTINCT sender_person_id,sender_display_name FROM messages WHERE conversation_id=$p0 AND sender_kind='person'", turn.ConversationId)]),
-			["persona"] = persona, ["guidance"] = "以澪的身份自然交流。可以直接回复、分条发消息，或保持沉默。",
+			["persona"] = persona, ["guidance"] = "以澪的身份自然交流。需要发言或分条发消息时调用 send_message；不调用 send_message 即表示保持沉默。",
 			["conversation"] = turn.Conversation.DeepClone(), ["audience_scope"] = turn.Scope, ["messages"] = turn.Messages.DeepClone(),
 			["already_sent"] = receipts.DeepClone(), ["memories"] = memories, ["mounted_tools"] = mounted
 		};

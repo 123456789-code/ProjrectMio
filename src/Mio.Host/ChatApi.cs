@@ -7,7 +7,9 @@ using Mio.Core.Storage;
 
 namespace Mio.Host;
 
+/// <summary>聊天 REST 接口，提供会话列表、历史消息分页查询、发消息（含附件上传）及附件下载。</summary>
 internal static class ChatApi {
+	/// <summary>挂载聊天和附件相关的路由。</summary>
 	public static void Map(RouteGroupBuilder api) {
 		api.MapGet("/conversations", (HttpContext ctx, ChatRepository chat, IEngineControl engine) => new { Items = chat.Conversations(ctx.Role(), ctx.PersonId(), engine.Ready) });
 		api.MapGet("/conversations/{conversation_id}/messages", (HttpContext ctx, string conversation_id, string? before, int? limit, string? q, ChatRepository chat) => chat.History(ctx.Role(), ctx.PersonId(), conversation_id, before, Math.Clamp(limit ?? 50, 1, 100), q));
@@ -33,6 +35,7 @@ internal static class ChatApi {
 		});
 	}
 
+	/// <summary>接收 JSON 或 multipart 表单发信请求，落库并广播后送入调度队列。</summary>
 	private static async Task<IResult> SendAsync(HttpContext ctx, string conversation_id, ChatRepository chat, SocketHub hub, ChatOrchestrator orchestrator) {
 		var uploads = new List<Upload>();
 		string[] references = [];

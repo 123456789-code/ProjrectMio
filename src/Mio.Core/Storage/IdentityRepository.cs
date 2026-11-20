@@ -5,9 +5,11 @@ using Mio.Core.Domain;
 
 namespace Mio.Core.Storage;
 
+/// <summary>账号、人物与通道绑定仓储，负责创建账号、PBKDF2 密码校验、会话兜底及绑定撤销。</summary>
 public sealed class IdentityRepository(Database db) {
 	public const string PROFILE = "SELECT a.account_id,a.username,a.role,a.person_id,p.display_name,p.preferred_name FROM accounts a LEFT JOIN persons p ON p.person_id=a.person_id";
 
+	/// <summary>创建新账号（可选同时建立关联人物和默认私聊会话）。</summary>
 	public JsonObject Create(JsonObject input, bool initialize = false) {
 		string username = input.Required("username");
 		string password = input.Required("password");
@@ -46,15 +48,17 @@ public sealed class IdentityRepository(Database db) {
 		return Rfc2898DeriveBytes.Pbkdf2(password, salt, 210000, HashAlgorithmName.SHA256, 32);
 	}
 
+	/// <summary>校验用户名和密码（恒定时间比对 PBKDF2 哈希），失败或已禁用返回 null。</summary>
 	public Account? Authenticate(string username, string password) {
 		using SqlSession session = db.Open();
 		Account? account = session.One("SELECT * FROM accounts WHERE username=$p0 AND disabled=0", username)?.Deserialize<Account>(Database.Json);
 		return account is not null && CryptographicOperations.FixedTimeEquals(account.PasswordHash, Hash(password, account.PasswordSalt)) ? account : null;
 	}
 
+	/// <summary>修改账号角色、密码或禁用状态，并递增 session_epoch 立即踢出旧登录态。</summary>
 	public JsonObject PatchAccount(string id, JsonObject input) {
 		return db.Write(session => {
-			Account account = new Repository<Account>().Get(session, id) ?? throw DomainError.Missing();
+			Account account = session.One("SELECT * FROM accounts WHERE account_id=$p0", id)?.Deserialize<Account>(Database.Json) ?? throw DomainError.Missing();
 			string role = input.Optional("role") ?? account.Role;
 			string? person = role == "root" ? account.PersonId : account.PersonId ?? CreatePerson(session, account.Username, null);
 			string? password = input.Optional("password");

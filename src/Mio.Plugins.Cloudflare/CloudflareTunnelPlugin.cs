@@ -5,6 +5,7 @@ using Mio.Core.Plugins;
 
 namespace Mio.Plugins.Cloudflare;
 
+/// <summary>Cloudflare Tunnel 内网穿透插件，托管 cloudflared 子进程并在断线/公网不可达时自愈重连。</summary>
 public sealed partial class CloudflareTunnelPlugin : IChannelPlugin {
 	public string ChannelId => "cloudflare";
 	public string ChannelType => "cloudflare";
@@ -70,6 +71,7 @@ public sealed partial class CloudflareTunnelPlugin : IChannelPlugin {
 		return Task.CompletedTask;
 	}
 
+	/// <summary>启动并守护 cloudflared 隧道进程（支持 Named Tunnel 与临时 Quick Tunnel），异常退出后退避重启。</summary>
 	private async Task RunAsync(ChannelContext context, CancellationToken token) {
 		int backoff = 2;
 		while (!token.IsCancellationRequested) {
@@ -129,8 +131,9 @@ public sealed partial class CloudflareTunnelPlugin : IChannelPlugin {
 					Child = process;
 				}
 
-				Task stderr_task = PumpLogsAsync(process.StandardError, log_file, public_host, run_cancel.Token);
-				Task stdout_task = PumpLogsAsync(process.StandardOutput, log_file, public_host, run_cancel.Token);
+				using var log_gate = new SemaphoreSlim(1);
+				Task stderr_task = PumpLogsAsync(process.StandardError, log_file, log_gate, public_host, run_cancel.Token);
+				Task stdout_task = PumpLogsAsync(process.StandardOutput, log_file, log_gate, public_host, run_cancel.Token);
 				Task health_task = MonitorHealthAsync(metrics, public_host, local_url, token_file is not null && public_probe, check_interval, run_cancel, process);
 
 				await process.WaitForExitAsync(run_cancel.Token);
@@ -181,18 +184,19 @@ public sealed partial class CloudflareTunnelPlugin : IChannelPlugin {
 		}
 	}
 
-	private async Task PumpLogsAsync(StreamReader reader, string log_file, string? public_host, CancellationToken token) {
+	private async Task PumpLogsAsync(StreamReader reader, string log_file, SemaphoreSlim log_gate, string? public_host, CancellationToken token) {
 		try {
 			while (!token.IsCancellationRequested) {
 				string? line = await reader.ReadLineAsync(token);
 				if (line is null) {
 					break;
 				}
+				await log_gate.WaitAsync(token);
 				try {
 					await File.AppendAllTextAsync(log_file, line + Environment.NewLine, token);
 				}
-				catch {
-					// Ignore transient log file contention.
+				finally {
+					log_gate.Release();
 				}
 				if (line.Contains("Registered tunnel connection", StringComparison.OrdinalIgnoreCase)) {
 					string detail = string.IsNullOrWhiteSpace(public_host) ? "Named Tunnel 已连接" : $"已连接 https://{public_host}";
@@ -212,6 +216,7 @@ public sealed partial class CloudflareTunnelPlugin : IChannelPlugin {
 		catch (OperationCanceledException) { }
 	}
 
+	/// <summary>定期检查 cloudflared /ready 指标及公网探活，连续异常时重启隧道进程。</summary>
 	private async Task MonitorHealthAsync(string? metrics, string? public_host, string local_url, bool public_probe, int interval_seconds, CancellationTokenSource run_cancel, Process process) {
 		CancellationToken token = run_cancel.Token;
 		if (string.IsNullOrWhiteSpace(metrics) && (!public_probe || string.IsNullOrWhiteSpace(public_host))) {

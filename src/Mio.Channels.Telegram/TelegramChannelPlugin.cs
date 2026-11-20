@@ -8,6 +8,7 @@ using Mio.Core.Storage;
 
 namespace Mio.Channels.Telegram;
 
+/// <summary>Telegram Bot 通道插件，基于长轮询收信并支持文本分段发送与文件/图片投递。</summary>
 public sealed class TelegramChannelPlugin : IChannelPlugin, IToolProvider {
 	public string ChannelId => "tg-main";
 	public string ChannelType => "telegram";
@@ -22,28 +23,24 @@ public sealed class TelegramChannelPlugin : IChannelPlugin, IToolProvider {
 	private volatile BotSession? ActiveSession;
 	private volatile string? BlobRoot;
 
-	private sealed class BotSession(HttpClient http, string api_base, string token, string username) : IDisposable {
-		internal HttpClient Http { get; } = http;
-		internal string ApiBase { get; } = api_base.TrimEnd('/');
-		internal string Token { get; } = token;
-		internal string Username { get; } = username;
+	/// <summary>Telegram Bot HTTP API 会话封装，统一处理 JSON 与表单上传请求。</summary>
+	private sealed class BotSession(HttpClient http, string api_base, string token) : IDisposable {
+		private readonly HttpClient Http = http;
+		private readonly string ApiBase = api_base.TrimEnd('/');
+		private readonly string Token = token;
 
 		internal async Task<JsonObject> CallJsonAsync(string method, JsonObject parameters, CancellationToken ct) {
-			string url = $"{ApiBase}/bot{Token}/{method}";
 			using var content = new StringContent(parameters.ToJsonString(), Encoding.UTF8, "application/json");
-			using HttpResponseMessage response = await Http.PostAsync(url, content, ct);
-			string text = await response.Content.ReadAsStringAsync(ct);
-			JsonObject parsed = JsonNode.Parse(text)?.AsObject() ?? throw new InvalidDataException("Telegram 响应格式无效");
-			if (parsed["ok"]?.GetValue<bool>() != true) {
-				string description = parsed["description"]?.ToString() ?? $"HTTP {(int)response.StatusCode}";
-				throw new IOException("Telegram API 错误：" + description);
-			}
-			return parsed;
+			return await PostAsync(method, content, ct);
 		}
 
-		internal async Task<JsonObject> CallMultipartAsync(string method, MultipartFormDataContent form, CancellationToken ct) {
+		internal Task<JsonObject> CallMultipartAsync(string method, MultipartFormDataContent form, CancellationToken ct) {
+			return PostAsync(method, form, ct);
+		}
+
+		private async Task<JsonObject> PostAsync(string method, HttpContent content, CancellationToken ct) {
 			string url = $"{ApiBase}/bot{Token}/{method}";
-			using HttpResponseMessage response = await Http.PostAsync(url, form, ct);
+			using HttpResponseMessage response = await Http.PostAsync(url, content, ct);
 			string text = await response.Content.ReadAsStringAsync(ct);
 			JsonObject parsed = JsonNode.Parse(text)?.AsObject() ?? throw new InvalidDataException("Telegram 响应格式无效");
 			if (parsed["ok"]?.GetValue<bool>() != true) {
@@ -108,6 +105,7 @@ public sealed class TelegramChannelPlugin : IChannelPlugin, IToolProvider {
 		return Task.CompletedTask;
 	}
 
+	/// <summary>验证 Bot Token 并持续调用 getUpdates 拉取新消息，异常时指数退避重连。</summary>
 	private async Task RunAsync(ChannelContext context, CancellationToken token) {
 		long offset = 0;
 		int backoff = 2;
@@ -127,10 +125,9 @@ public sealed class TelegramChannelPlugin : IChannelPlugin, IToolProvider {
 				int poll_timeout = int.TryParse(Field(settings, "PollTimeoutSeconds"), out int pt) ? Math.Clamp(pt, 5, 50) : 25;
 
 				HttpClient http = BuildClient(proxy_url);
-				session = new BotSession(http, api_base, bot_token, "");
+				session = new BotSession(http, api_base, bot_token);
 				JsonObject me = await session.CallJsonAsync("getMe", new JsonObject(), loop_cancel.Token);
 				string username = me["result"]?["username"]?.ToString() ?? me["result"]?["id"]?.ToString() ?? "bot";
-				session = new BotSession(http, api_base, bot_token, username);
 				ActiveSession = session;
 				Status = new("connected", $"Telegram @{username} 已连接", DateTimeOffset.UtcNow);
 				backoff = 2;
@@ -186,6 +183,7 @@ public sealed class TelegramChannelPlugin : IChannelPlugin, IToolProvider {
 		}
 	}
 
+	/// <summary>过滤机器人自身消息后，将 Telegram 私聊或群聊消息写入对应本地会话。</summary>
 	private void HandleInbound(ChannelContext context, JsonObject message) {
 		JsonObject? chat = message["chat"] as JsonObject;
 		JsonObject? from = message["from"] as JsonObject;
@@ -292,6 +290,7 @@ public sealed class TelegramChannelPlugin : IChannelPlugin, IToolProvider {
 		return Status;
 	}
 
+	/// <summary>发送消息到 Telegram（超 4000 字自动分段，并逐个上传附件图片或文档）。</summary>
 	public async Task<DeliveryReceipt> SendAsync(OutboundMessage message, CancellationToken cancellation_token) {
 		BotSession? session = ActiveSession;
 		if (session is null || Status.State != "connected") {

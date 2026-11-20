@@ -8,7 +8,9 @@ using Mio.Core.Storage;
 
 namespace Mio.Host;
 
+/// <summary>认证与路由总装配端点，负责登录、托盘一次性票据兑换以及受保护 API 分组挂载。</summary>
 internal static class AuthApi {
+	/// <summary>注册无需登录的认证入口（初始化状态检查、密码登录、托盘票据签发与兑换）。</summary>
 	public static void MapPublic(WebApplication app) {
 		app.MapGet("/api/auth/bootstrap-status", (Database db, IConfiguration config) => {
 			using SqlSession session = db.Open();
@@ -42,9 +44,10 @@ internal static class AuthApi {
 		return ctx.SignInAsync(new ClaimsPrincipal(new ClaimsIdentity(claims, CookieAuthenticationDefaults.AuthenticationScheme)));
 	}
 
+	/// <summary>注册登录后的核心业务路由，按角色划分为普通会话、管理员观测与 root 系统管理。</summary>
 	public static void MapAuthenticated(this RouteGroupBuilder api) {
-		api.MapPost("/auth/logout", async (HttpContext ctx, Database db, AuditService audit) => {
-			audit.RecordAccount(ctx.AccountId(), ctx.Username(db), ctx.Role(), "auth.logout", "auth", ctx.AccountId(), $"账号 {ctx.Username(db)} 退出登录");
+		api.MapPost("/auth/logout", async (HttpContext ctx, AuditService audit) => {
+			audit.RecordAccount(ctx.AccountId(), ctx.Username(), ctx.Role(), "auth.logout", "auth", ctx.AccountId(), $"账号 {ctx.Username()} 退出登录");
 			await ctx.SignOutAsync();
 			return Results.NoContent();
 		});
@@ -60,7 +63,7 @@ internal static class AuthApi {
 		ChatApi.Map(api);
 		RouteGroupBuilder admin = api.Roles("owner", "root");
 		ManagementApi.Map(api.Roles("root"));
-		Observatory.Map(admin, admin);
+		Observatory.Map(admin);
 		ControlApi.Map(admin, api.Roles("root", "owner", "trusted"));
 	}
 }

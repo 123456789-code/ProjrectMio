@@ -10,7 +10,9 @@ using Mio.Core.Storage;
 
 namespace Mio.Host;
 
+/// <summary>WebSocket 实时事件中心（/api/ws），按用户权限过滤并推送消息流、状态与审批事件。</summary>
 internal sealed class SocketHub(Database db, ApprovalService approvals, IHostApplicationLifetime lifetime) : IRealtimeSink {
+	/// <summary>单个已连接 WebSocket 客户端的身份与待发送消息队列。</summary>
 	private sealed class Peer(ClaimsPrincipal user) {
 		public ClaimsPrincipal User { get; } = user;
 		public Channel<byte[]> Queue { get; } = Channel.CreateUnbounded<byte[]>(new UnboundedChannelOptions { SingleReader = true });
@@ -41,11 +43,13 @@ internal sealed class SocketHub(Database db, ApprovalService approvals, IHostApp
 		}
 	}
 
-	public void ConversationEvent(string name, string conversation_id, object data, bool include_root = false) {
+	/// <summary>向所有有权查看指定会话的在线客户端推送事件。</summary>
+	public void ConversationEvent(string name, string conversation_id, object data) {
 		using SqlSession session = db.Open();
-		Publish(name, data, user => (include_root && user.IsInRole("root")) || ChatRepository.CanRead(session, user.FindFirstValue(ClaimTypes.Role)!, user.FindFirstValue("person_id"), conversation_id));
+		Publish(name, data, user => ChatRepository.CanRead(session, user.FindFirstValue(ClaimTypes.Role)!, user.FindFirstValue("person_id"), conversation_id));
 	}
 
+	/// <summary>升级 WebSocket 连接，发送 hello 握手并并发维持读写循环。</summary>
 	public async Task ConnectAsync(HttpContext context) {
 		if (!context.WebSockets.IsWebSocketRequest) {
 			throw DomainError.Invalid("需要 WebSocket 连接");

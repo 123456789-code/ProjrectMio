@@ -3,6 +3,7 @@ using System.Reflection;
 
 namespace Mio.Tray;
 
+/// <summary>Windows 托盘程序配色、资源加载（图标/头像）与圆角/圆形绘图辅助。</summary>
 internal static class MioTheme {
 	internal static readonly Color SailorBlue = Color.FromArgb(59, 91, 219);
 	internal static readonly Color OceanDeep = Color.FromArgb(40, 66, 178);
@@ -60,6 +61,7 @@ internal static class MioTheme {
 	}
 }
 
+/// <summary>托盘右键菜单的自定义浅色主题渲染器。</summary>
 internal sealed class MioMenuRenderer : ToolStripProfessionalRenderer {
 	internal MioMenuRenderer() : base(new Palette()) {
 		RoundedEdges = false;
@@ -100,6 +102,7 @@ internal sealed class MioMenuRenderer : ToolStripProfessionalRenderer {
 		e.Graphics.DrawLine(pen, 14, y, e.Item.Width - 14, y);
 	}
 
+	/// <summary>托盘菜单颜色表，统一覆盖 WinForms 默认的蓝灰色配色。</summary>
 	private sealed class Palette : ProfessionalColorTable {
 		public override Color MenuBorder => MioTheme.Line;
 		public override Color MenuItemBorder => Color.Transparent;

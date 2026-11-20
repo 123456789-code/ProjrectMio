@@ -9,7 +9,9 @@ using Mio.Core.Storage;
 
 namespace Mio.Core.Chat;
 
+/// <summary>聊天调度中心，负责按隔离域排队防抖、合并连发消息、处理插话打断并驱动模型回合执行。</summary>
 public sealed class ChatOrchestrator(Database db, RuntimeConfig config, QuotaService quotas, PluginHost plugins, IAgentEngine engine, ContextBuilder builder, IRealtimeSink sink) {
+	/// <summary>单个隔离域的防抖队列与运行状态。</summary>
 	private sealed class Lane {
 		public List<JsonObject> Pending { get; } = [];
 		public long First { get; set; }
@@ -20,6 +22,7 @@ public sealed class ChatOrchestrator(Database db, RuntimeConfig config, QuotaSer
 		public Task Worker { get; set; } = Task.CompletedTask;
 		public Dictionary<string, JsonArray> Receipts { get; } = [];
 	}
+	/// <summary>隔离域并发互斥锁与当前引用计数。</summary>
 	private sealed class ScopeTurn {
 		public SemaphoreSlim Gate { get; } = new(1);
 		public int Users { get; set; }
@@ -58,6 +61,7 @@ public sealed class ChatOrchestrator(Database db, RuntimeConfig config, QuotaSer
 		Enqueue(row);
 	}
 
+	/// <summary>将入站消息放入对应隔离域队列；若同一会话正在回复则打断当前回合。</summary>
 	public void Enqueue(JsonObject message) {
 		if (!engine.Ready || Shutdown.IsCancellationRequested) {
 			return;
@@ -83,6 +87,7 @@ public sealed class ChatOrchestrator(Database db, RuntimeConfig config, QuotaSer
 		}
 	}
 
+	/// <summary>隔离域消费循环，等待防抖窗口结束后批量取出同一发言人的消息并触发回合。</summary>
 	private async Task DrainAsync(string scope, Lane lane) {
 		while (!Shutdown.IsCancellationRequested) {
 			JsonArray batch;
@@ -137,6 +142,12 @@ public sealed class ChatOrchestrator(Database db, RuntimeConfig config, QuotaSer
 					}
 				}
 			}
+			catch (OperationCanceledException) when (Shutdown.IsCancellationRequested) {
+				return;
+			}
+			catch {
+				// Prevent unexpected errors outside ExecuteAsync from killing the lane consumer loop.
+			}
 			finally {
 				lock (Sync) {
 					lane.Active = null;
@@ -151,6 +162,7 @@ public sealed class ChatOrchestrator(Database db, RuntimeConfig config, QuotaSer
 		return (string?)message["sender_person_id"] ?? message["source_channel"] + ":" + message["channel_instance_id"] + ":" + message["sender_external_id"];
 	}
 
+	/// <summary>供定时提醒或自主节律调用，直接触发一次非聊天入站的模型回合。</summary>
 	public Task<TurnContext> RunScheduledAsync(string conversation_id, string kind, string source, JsonObject details, CancellationToken token) {
 		JsonObject wake = new() {
 			["source_channel"] = source, ["sender_display_name"] = "调度器", ["content_text"] = details.ToJsonString(TurnRequest.PromptJson)
@@ -189,6 +201,7 @@ public sealed class ChatOrchestrator(Database db, RuntimeConfig config, QuotaSer
 		}
 	}
 
+	/// <summary>执行单个模型回合：检查额度、组装输入、挂载工具回调并记录完整的 turn_trace。</summary>
 	private async Task<TurnContext> ExecuteAsync(SqlSession session, TurnContext turn, JsonArray receipts, string kind, CancellationToken token) {
 		string conversation_id = turn.ConversationId;
 		JsonArray batch = turn.Messages;
@@ -196,8 +209,8 @@ public sealed class ChatOrchestrator(Database db, RuntimeConfig config, QuotaSer
 		session.Execute("INSERT INTO turn_traces(trace_id,conversation_id,isolation_scope_id,trigger_kind,started_at,engine_name,model_input_json,injected_memories_json,mounted_tools_json) VALUES($p0,$p1,$p2,$p6,$p3,$p4,'{}','[]',$p5)", turn.TraceId, conversation_id, turn.Scope, db.Now, engine.Name, JsonSerializer.Serialize(tools.Select(tool => tool.Name)), kind);
 		void Status(string state, string detail = "") {
 			lock (Sync) {
-				if (kind == "chat") {
-					Lanes[turn.Scope].State = state;
+				if (kind == "chat" && Lanes.TryGetValue(turn.Scope, out Lane? active_lane)) {
+					active_lane.State = state;
 				}
 			}
 			sink.ConversationEvent("mio.status", conversation_id, new { ConversationId = conversation_id, State = state, Detail = detail, turn.TraceId });
@@ -252,20 +265,10 @@ public sealed class ChatOrchestrator(Database db, RuntimeConfig config, QuotaSer
 					}
 				},
 				BuildInput = (id, fresh) => builder.Build(turn, tools, id, fresh, receipts),
-				RecordInput = payload => session.Execute("UPDATE turn_traces SET model_input_json=json_set(model_input_json,'$.requests',json_insert(coalesce(json_extract(model_input_json,'$.requests'),'[]'),'$[#]',json($p1))) WHERE trace_id=$p0", turn.TraceId, payload),
-				Stream = chunk => {
-					if (chunk.Kind == "text") {
-						sink.ConversationEvent("mio.stream_chunk", conversation_id, new { ConversationId = conversation_id, turn.TraceId, Chunk = chunk.Text, chunk.Kind, Done = false });
-					}
-				}
+				RecordInput = payload => session.Execute("UPDATE turn_traces SET model_input_json=json_set(model_input_json,'$.requests',json_insert(coalesce(json_extract(model_input_json,'$.requests'),'[]'),'$[#]',json($p1))) WHERE trace_id=$p0", turn.TraceId, payload)
 			};
 			TurnResult result = await engine.RunTurnAsync(request, token);
 			token.ThrowIfCancellationRequested();
-			string text = result.Text.Trim();
-			if (turn.Sent.Count == 0 && text.Length > 0 && text != "[[SILENT]]") {
-				TurnContext.Ambient.Value = turn;
-				await plugins.InvokeAsync("send_message", new JsonObject { ["text"] = result.Text }, token);
-			}
 			stop = result.StopReason;
 		}
 		catch (OperationCanceledException) when (token.IsCancellationRequested) {
@@ -287,7 +290,6 @@ public sealed class ChatOrchestrator(Database db, RuntimeConfig config, QuotaSer
 				session.Execute("UPDATE messages SET trace_id=$p1,status=$p2 WHERE message_id=$p0", item!["message_id"], turn.TraceId, status);
 				sink.ConversationEvent("message.updated", conversation_id, new { ConversationId = conversation_id, MessageId = item["message_id"], Status = status, Deliveries = Array.Empty<object>() });
 			}
-			sink.ConversationEvent("mio.stream_chunk", conversation_id, new { ConversationId = conversation_id, turn.TraceId, Chunk = "", Done = true });
 			Status("idle");
 		}
 		return turn;

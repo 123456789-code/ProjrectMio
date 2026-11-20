@@ -104,6 +104,9 @@ public sealed class IntegrationTests {
 		Assert.True((bool)page["has_more"]!);
 		JsonObject previous = await Body(await owner.GetAsync(path + "?before=" + page.Required("next_cursor")));
 		Assert.Equal((string?)original["message"]?["message_id"], (string?)previous["items"]?[0]?["message_id"]);
+		Assert.Equal(HttpStatusCode.Accepted, (await owner.PostAsJsonAsync(path, new { ClientMsgId = Database.Id(), Text = "昨晚买了瓶橘子汽水" }, Database.Json)).StatusCode);
+		JsonObject cjk = await Body(await owner.GetAsync(path + "?q=" + Uri.EscapeDataString("汽水")));
+		Assert.Single(cjk["items"]!.AsArray());
 		using var form = new MultipartFormDataContent();
 		form.Add(new StringContent(Database.Id()), "client_msg_id");
 		form.Add(new ByteArrayContent("sample attachment"u8.ToArray()), "files", "sample.txt");

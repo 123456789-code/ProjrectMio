@@ -49,11 +49,11 @@ public sealed class ManagementTests {
 		using HttpClient root = await host.LoginAsync("root");
 		string now = host.Db.Now;
 		using (SqlSession session = host.Db.Open()) {
-			new Repository<MemoryEpisode>().Insert(session, new MemoryEpisode { EpisodeId = "episode", AudienceScope = "scope:owner", Title = "bridge", VividText = "vivid", HazyText = "hazy", FaintText = "faint", Importance = 0.5, OccurredAt = now, LastReinforcedAt = now, UpdatedAt = now, CreatedAt = now });
-			new Repository<MemoryFact>().Insert(session, new MemoryFact { FactId = "fact", AudienceScope = "scope:owner", Subject = "subject", Body = "body", Category = "fact", State = "active", ValidFrom = now, CreatedAt = now, UpdatedAt = now });
-			new Repository<TurnTrace>().Insert(session, new TurnTrace { TraceId = "trace", ConversationId = "conv:owner", IsolationScopeId = "scope:owner", StartedAt = now, EngineName = "test", TriggerKind = "user_message", ModelInput = new JsonObject { ["context_header"] = "test input" }, MountedTools = new JsonArray(), InjectedMemories = new JsonArray() });
-			new Repository<Reminder>().Insert(session, new Reminder { ReminderId = "reminder", Purpose = "reminder", Topic = "meeting", DueAt = now, Status = "pending", CreatedAt = now });
-			new Repository<InitiativeEvent>().Insert(session, new InitiativeEvent { EventId = "event", TriggerKind = "test", TriggeredAt = now, DecisionSummary = "test record", ActionTaken = "none" });
+			session.Execute("INSERT INTO memory_episodes(episode_id,audience_scope,title,vivid_text,hazy_text,faint_text,importance,half_life_days,occurred_at,last_reinforced_at,created_at,updated_at) VALUES('episode','scope:owner','bridge','vivid','hazy','faint',0.5,24.5,$p0,$p0,$p0,$p0)", now);
+			session.Execute("INSERT INTO memory_facts(fact_id,audience_scope,category,subject,body,state,valid_from,created_at,updated_at) VALUES('fact','scope:owner','fact','subject','body','active',$p0,$p0,$p0)", now);
+			session.Execute("INSERT INTO turn_traces(trace_id,conversation_id,isolation_scope_id,trigger_kind,started_at,engine_name,model_input_json,injected_memories_json,mounted_tools_json) VALUES('trace','conv:owner','scope:owner','user_message',$p0,'test','{\"context_header\":\"test input\"}','[]','[]')", now);
+			session.Execute("INSERT INTO reminders(reminder_id,purpose,topic,due_at,status,created_at) VALUES('reminder','reminder','meeting',$p0,'pending',$p0)", now);
+			session.Execute("INSERT INTO initiative_events(event_id,trigger_kind,triggered_at,decision_summary,action_taken) VALUES('event','test',$p0,'test record','none')", now);
 		}
 		Assert.Equal("vivid", (string?)(await Read(await owner.GetAsync("/api/memory/episodes?q=bridge")))["items"]?[0]?["current_tier"]);
 		await Read(await owner.PatchAsJsonAsync("/api/memory/episodes/episode", new { Disabled = true }, Database.Json));

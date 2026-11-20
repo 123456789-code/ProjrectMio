@@ -5,9 +5,11 @@ using Mio.Core.Storage;
 
 namespace Mio.Core.Security;
 
+/// <summary>每日调用额度统计与限流服务，按角色区分个人上限、访客共享池和记忆整理每日次数。</summary>
 public sealed class QuotaService(Database db, TimeZoneInfo zone) {
 	public string DayKey => TimeZoneInfo.ConvertTime(db.Clock.GetUtcNow(), zone).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
+	/// <summary>检查额度并原子记账；超限或无权限时返回 false。</summary>
 	public bool TryRecord(string category, string? account_id = null, string? conversation_id = null, bool force = false, string? speaker_id = null) {
 		return db.Write(session => {
 			string day = DayKey;

@@ -10,9 +10,11 @@ using Mio.Core.Storage;
 
 namespace Mio.Core.Initiative;
 
+/// <summary>自主意识与提醒调度器，定期检查到期提醒并按活跃节律决定是否唤醒澪主动思考或联系主人。</summary>
 public sealed class InitiativeScheduler(Database db, TimeZoneInfo zone, IAgentEngine engine, ChatOrchestrator chat, QuotaService quotas, PluginHost plugins, IRealtimeSink sink) {
 	private readonly SemaphoreSlim Gate = new(1);
 
+	/// <summary>后台心跳入口：先触发所有到期提醒，再执行一次自主节律检查。</summary>
 	public async Task TickAsync(CancellationToken token) {
 		await Gate.WaitAsync(token);
 		try {
@@ -30,7 +32,7 @@ public sealed class InitiativeScheduler(Database db, TimeZoneInfo zone, IAgentEn
 						Record(session, reminder.Required("purpose"), db.Now, reminder.Optional("target_person_id"), "skipped", "提醒的目标会话不可用", "target_unavailable", [], null);
 						continue;
 					}
-					await RunAsync(session, target, reminder.Required("purpose"), "reminder", new JsonObject { ["reminder"] = reminder, ["instructions"] = "按到期提醒的主题行动，给目标会话发送提醒，或执行安排的个人唤醒。" }, token);
+					await RunAsync(session, target, reminder.Required("purpose"), "reminder", new JsonObject { ["reminder"] = reminder, ["instructions"] = "按到期提醒的主题行动，需要发送提醒时调用 send_message，或执行安排的个人唤醒。" }, token);
 				}
 			}
 			await RhythmAsync(session, false, token);
@@ -40,6 +42,7 @@ public sealed class InitiativeScheduler(Database db, TimeZoneInfo zone, IAgentEn
 		}
 	}
 
+	/// <summary>手动立即唤醒一次自主思考（跳过时间窗和冷却限制）。</summary>
 	public async Task<InitiativeResult> TriggerNowAsync(CancellationToken token) {
 		await Gate.WaitAsync(token);
 		try {
@@ -51,6 +54,7 @@ public sealed class InitiativeScheduler(Database db, TimeZoneInfo zone, IAgentEn
 		}
 	}
 
+	/// <summary>评估活跃时段、静音期、空闲时长和未回复冷却后，决定跳过还是启动自主思考回合。</summary>
 	private async Task<InitiativeResult?> RhythmAsync(SqlSession session, bool manual, CancellationToken token) {
 		JsonObject config = RuntimeConfig.Read(session)["initiative"]!.AsObject();
 		DateTimeOffset now = db.Clock.GetUtcNow();
@@ -94,7 +98,7 @@ public sealed class InitiativeScheduler(Database db, TimeZoneInfo zone, IAgentEn
 			return Record(session, kind, db.Now, person, "skipped", reason, reason, [], null);
 		}
 		JsonObject details = new() {
-			["instructions"] = "自由决定是否探索、研究、使用工具、安排个人唤醒，或用 send_message 主动联系主人（已配置的通道会同步）。保持安静时输出 [[SILENT]]。",
+			["instructions"] = "自由决定是否探索、研究、使用工具、安排个人唤醒，或用 send_message 主动联系主人（已配置的通道会同步）。保持安静时不调用 send_message 即可。",
 			["time"] = LocalTime.Format(now, zone), ["time_weekday"] = LocalTime.Weekday(now, zone), ["idle_minutes"] = idle,
 			["poi_items"] = new JsonArray([.. session.Rows("SELECT * FROM poi_items WHERE status='active' ORDER BY priority DESC")]),
 			["pending_reminders"] = new JsonArray([.. session.Rows("SELECT * FROM reminders WHERE target_conversation_id='conv:owner' AND status='pending' ORDER BY due_at")]),

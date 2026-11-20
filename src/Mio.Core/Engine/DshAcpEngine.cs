@@ -10,6 +10,7 @@ using Mio.Core.Tools;
 
 namespace Mio.Core.Engine;
 
+/// <summary>基于 DSH ACP 协议的模型引擎，通过子进程标准输入输出与后端通信并桥接工具审批。</summary>
 public sealed class DshAcpEngine(Database db, MioConfiguration settings, ApprovalService approvals, Func<TurnRequest, JsonObject> bridge, Action<string> release) : IAgentEngine {
 	private static readonly JsonSerializerOptions ProtocolJson = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 	private readonly ConcurrentDictionary<string, CancellationTokenSource> Running = new();
@@ -43,6 +44,7 @@ public sealed class DshAcpEngine(Database db, MioConfiguration settings, Approva
 		return Task.CompletedTask;
 	}
 
+	/// <summary>生成覆盖配置的补丁文件并拉起 DSH ACP 子进程。</summary>
 	private Process Start() {
 		string path = Path.Combine(db.DirectoryPath, "active.patch.yml");
 		string provider = string.IsNullOrWhiteSpace(settings.Engine.DshProvider) ? "deepseek-account" : settings.Engine.DshProvider;
@@ -87,6 +89,7 @@ public sealed class DshAcpEngine(Database db, MioConfiguration settings, Approva
 		return process;
 	}
 
+	/// <summary>在指定隔离域内启动一轮 ACP 对话，保证同一隔离域不会并发执行。</summary>
 	public async Task<TurnResult> RunTurnAsync(TurnRequest request, CancellationToken token) {
 		using var cancel = CancellationTokenSource.CreateLinkedTokenSource(token);
 		if (!Running.TryAdd(request.Scope, cancel)) {
@@ -100,7 +103,15 @@ public sealed class DshAcpEngine(Database db, MioConfiguration settings, Approva
 			finally {
 				child.StandardInput.Close();
 				if (!child.HasExited) {
-					await child.WaitForExitAsync();
+					using var exit_timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+					try {
+						await child.WaitForExitAsync(exit_timeout.Token);
+					}
+					catch (OperationCanceledException) {
+						if (!child.HasExited) {
+							child.Kill(true);
+						}
+					}
 				}
 			}
 		}
@@ -110,6 +121,7 @@ public sealed class DshAcpEngine(Database db, MioConfiguration settings, Approva
 		}
 	}
 
+	/// <summary>与 DSH 子进程完成 JSON-RPC 握手、新建或恢复会话、流式收发及权限审批拦截。</summary>
 	private async Task<TurnResult> ExchangeAsync(Process child, TurnRequest request, CancellationToken token) {
 		using SqlSession storage = db.Open();
 		string key = "dsh-session:" + request.Scope;
@@ -148,7 +160,7 @@ public sealed class DshAcpEngine(Database db, MioConfiguration settings, Approva
 					if (message) {
 						text.Append(chunk.ToString());
 					}
-					request.Stream(new(message ? "text" : "thought", chunk.ToString()));
+					request.Stream?.Invoke(new(message ? "text" : "thought", chunk.ToString()));
 				}
 				if (incoming == "session/request_permission") {
 					JsonNode? choice = null;
@@ -198,8 +210,14 @@ public sealed class DshAcpEngine(Database db, MioConfiguration settings, Approva
 			throw;
 		}
 		finally {
-			if (capabilities["agentCapabilities"]?["sessionCapabilities"]?["close"] is not null && !child.HasExited) {
-				await CallAsync("session/close", new { SessionId = id }, CancellationToken.None);
+			if (id is not null && capabilities["agentCapabilities"]?["sessionCapabilities"]?["close"] is not null && !child.HasExited) {
+				using var close_timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+				try {
+					await CallAsync("session/close", new { SessionId = id }, close_timeout.Token);
+				}
+				catch {
+					// Force kill below if the child fails to acknowledge session/close cleanly.
+				}
 				if (!child.HasExited) {
 					child.Kill(true);
 				}

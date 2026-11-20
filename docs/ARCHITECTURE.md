@@ -66,8 +66,7 @@ E:\code\ProjrectMio\
 │  │  ├─ Initiative\                # POI 兴趣管理、活跃节律调度、双轨主动联系路由
 │  │  ├─ Chat\                      # 自然聊天流（防抖合并、分条回复、插话打断与已送达回执）
 │  │  ├─ Tools\                     # 宿主原生工具（send/contacts/history/memory/persona/poi/wake/status）
-│  │  ├─ Security\                  # 角色权限、额度统计、审批队列与限时自动批准窗口
-│  │  └─ Migration\                 # FishAgent 只读导入器（人格/记忆/账号/历史）
+│  │  └─ Security\                  # 角色权限、额度统计、审批队列与限时自动批准窗口
 │  ├─ Mio.Host\                     # ASP.NET Core 宿主（net10.0，Windows/Linux 通用）
 │  │  ├─ Api\                       # REST 端点（严格对齐 API_CONTRACT.md）
 │  │  ├─ Realtime\                  # WebSocket 事件广播中心（/api/ws）
@@ -296,9 +295,9 @@ E:\code\ProjrectMio\
 ### 7.1 自然聊天流（ChatFlow）
 
 - **消息防抖合并**：同一会话短时间内连续收到同一人的多条消息，合并等待 `debounce_ms`（默认 1200ms，最长 4000ms，WebUI 可调；绝不硬编码检测“等下/我找”关键词）后作为同一次上下文输入交给澪。
-- **自由发言方式**：
-  - 澪可直接输出自然回复文本（作为一条消息发送），**也可以**在回合中调用 `send_message` 分条即时发多句；
-  - 若本轮已通过 `send_message` 发过消息，最终多余草稿不重复发送；若澪明确输出空或 `[[SILENT]]`，本轮静默结束；
+- **发言方式**：
+  - 发言（单条或分条）一律由澪在回合中主动调用 `send_message` 完成；
+  - 未调用 `send_message` 即表示本轮保持沉默（不再对纯文本输出做自动补发，也不再使用 `[[SILENT]]` 标签）；
   - **插话打断**：当用户在新一轮尚未结束时发出新消息，宿主中断当前生成、记录已实际送达的句子，把“已送达回执 + 用户新消息”一并交给下一轮。
 - **统一主线流路由**：
   - `owner` 在 WebUI 发消息 → 回复落盘 `conv:owner` 并 WebSocket 实时推给 WebUI（不刷屏发 QQ）；

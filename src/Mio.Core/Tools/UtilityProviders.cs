@@ -8,6 +8,7 @@ using Mio.Core.Storage;
 
 namespace Mio.Core.Tools;
 
+/// <summary>领地路径安全守卫，限制文件操作在 TerritoryRoot 内且禁止路径穿越和符号链接逃逸。</summary>
 internal sealed class Territory(MioConfiguration settings) {
 	public string Root => Path.GetFullPath(settings.TerritoryRoot ?? throw DomainError.Invalid("未配置 TerritoryRoot"));
 
@@ -31,6 +32,7 @@ internal sealed class Territory(MioConfiguration settings) {
 	}
 }
 
+/// <summary>领地文件工具，允许澪在自己的领地目录内列出、读写和删除文件。</summary>
 public sealed class TerritoryToolProvider(MioConfiguration settings) : ToolProvider {
 	private readonly Territory Area = new(settings);
 	public override string Name => "documents";
@@ -59,6 +61,7 @@ public sealed class TerritoryToolProvider(MioConfiguration settings) : ToolProvi
 	}
 }
 
+/// <summary>本地命令行子进程执行器。</summary>
 internal static class UtilityProcess {
 	public static async Task<JsonNode?> RunAsync(string executable, string cwd, string[] args, CancellationToken token) {
 		var start = new ProcessStartInfo(executable) { WorkingDirectory = cwd, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true, CreateNoWindow = true };
@@ -82,6 +85,7 @@ internal static class UtilityProcess {
 	}
 }
 
+/// <summary>Shell 执行工具：在领地内直接运行，越出领地目录时需先经过管理员审批。</summary>
 public sealed class ShellToolProvider(MioConfiguration settings, Database db, ApprovalService approvals) : ToolProvider {
 	private readonly Territory Area = new(settings);
 	public override string Name => "shell_exec";
@@ -122,6 +126,7 @@ public sealed class ShellToolProvider(MioConfiguration settings, Database db, Ap
 	}
 }
 
+/// <summary>Python 代码执行工具（固定以领地为工作目录）。</summary>
 public sealed class PythonToolProvider(MioConfiguration settings) : ToolProvider {
 	private readonly Territory Area = new(settings);
 	public override string Name => "python_exec";
@@ -136,6 +141,7 @@ public sealed class PythonToolProvider(MioConfiguration settings) : ToolProvider
 	}
 }
 
+/// <summary>网页抓取工具，读取指定 URL 的文本内容。</summary>
 public sealed class WebToolProvider(HttpClient client) : ToolProvider {
 	public override string Name => "web_search";
 	public override IReadOnlyList<ToolDefinition> GetTools() {

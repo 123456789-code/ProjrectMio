@@ -34,9 +34,7 @@
       "Endpoint": "ws://127.0.0.1:3001",
       "TokenEnv": "MIO_NAPCAT_TOKEN",
       "NapCatConfigPath": "",
-      "BotId": "",
-      "AttachmentRoots": [],
-      "ImageCacheRoots": []
+      "BotId": ""
     },
     "Telegram": {
       "Enabled": false,

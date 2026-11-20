@@ -5,6 +5,7 @@ using System.Text.Json.Nodes;
 
 namespace Mio.Tray;
 
+/// <summary>Windows 系统托盘生命周期控制器，负责守护 Mio.Host 子进程、管理右键菜单及免密打开 WebUI。</summary>
 internal sealed class TrayApplication : ApplicationContext {
 	private readonly string Config;
 	private readonly string State;
@@ -142,6 +143,7 @@ internal sealed class TrayApplication : ApplicationContext {
 		ExitThread();
 	}
 
+	/// <summary>通过 tray.secret 申请一次性登录票据并用 Cookie 登录本机 API 获取运行状态。</summary>
 	private async Task<JsonObject?> FetchStatusAsync() {
 		try {
 			if (!StatusAuthenticated) {
@@ -242,6 +244,7 @@ internal sealed class TrayApplication : ApplicationContext {
 		Process.Start(new ProcessStartInfo(target) { UseShellExecute = true })?.Dispose();
 	}
 
+	/// <summary>向本机宿主兑换免密登录链接并调用系统默认浏览器打开 WebUI。</summary>
 	private async Task OpenAsync() {
 		using var request = new HttpRequestMessage(HttpMethod.Post, "/api/auth/tray-ticket");
 		request.Headers.Add("X-Mio-Tray-Secret", (await File.ReadAllTextAsync(Path.Combine(State, "tray.secret"))).Trim());
@@ -251,6 +254,7 @@ internal sealed class TrayApplication : ApplicationContext {
 		Open(ticket["login_url"]!.ToString());
 	}
 
+	/// <summary>启动 Mio.Host 后台进程（用 stdin 管道感知托盘退出）。</summary>
 	private void StartChild() {
 		string directory = Path.GetDirectoryName(Config)!;
 		var output = new DirectoryInfo(AppContext.BaseDirectory);
