@@ -253,7 +253,11 @@ public sealed class ChatOrchestrator(Database db, RuntimeConfig config, QuotaSer
 				},
 				BuildInput = (id, fresh) => builder.Build(turn, tools, id, fresh, receipts),
 				RecordInput = payload => session.Execute("UPDATE turn_traces SET model_input_json=json_set(model_input_json,'$.requests',json_insert(coalesce(json_extract(model_input_json,'$.requests'),'[]'),'$[#]',json($p1))) WHERE trace_id=$p0", turn.TraceId, payload),
-				Stream = chunk => sink.ConversationEvent("mio.stream_chunk", conversation_id, new { ConversationId = conversation_id, turn.TraceId, Chunk = chunk.Text, chunk.Kind, Done = false })
+				Stream = chunk => {
+					if (chunk.Kind == "text") {
+						sink.ConversationEvent("mio.stream_chunk", conversation_id, new { ConversationId = conversation_id, turn.TraceId, Chunk = chunk.Text, chunk.Kind, Done = false });
+					}
+				}
 			};
 			TurnResult result = await engine.RunTurnAsync(request, token);
 			token.ThrowIfCancellationRequested();

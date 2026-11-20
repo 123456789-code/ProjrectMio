@@ -527,6 +527,7 @@
     }
 
     if (event === 'mio.stream_chunk') {
+      if (data?.kind && data.kind !== 'text') return;
       if (data?.conversation_id === S.convId) {
         if (data.trace_id && data.trace_id !== S.streamTraceId) {
           S.streamTraceId = data.trace_id;
