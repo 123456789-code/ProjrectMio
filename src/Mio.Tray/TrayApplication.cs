@@ -1,4 +1,5 @@
 ﻿using System.Diagnostics;
+using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json.Nodes;
 
@@ -7,47 +8,174 @@ namespace Mio.Tray;
 internal sealed class TrayApplication : ApplicationContext {
 	private readonly string Config;
 	private readonly string State;
+	private readonly int Port;
+	private readonly string? PublicUrl;
+	private readonly string? Territory;
 	private readonly HttpClient Client;
-	private readonly ContextMenuStrip Menu = new();
+	private readonly HttpClient StatusClient;
+	private readonly Icon AppIcon;
+	private readonly Image? Avatar;
+	private readonly ContextMenuStrip Menu;
 	private readonly NotifyIcon Icon;
+	private readonly StatusPopupForm Popup;
 	private readonly System.Windows.Forms.Timer Monitor = new() { Interval = 500 };
+	private readonly ToolStripMenuItem HeaderItem;
 	private Process? Child;
+	private bool StatusAuthenticated;
 
-	internal TrayApplication(string config, string state, int port) {
+	internal TrayApplication(string config, string state, int port, string? public_url, string? territory) {
 		Config = config;
 		State = state;
-		Client = new() { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
-		Icon = new() { Text = "ProjectMio", Icon = SystemIcons.Application, ContextMenuStrip = Menu };
-		Menu.Items.Add("打开 WebUI", null, async (_, _) => await UiAsync(OpenAsync));
-		Menu.Items.Add("重启宿主", null, async (_, _) => await UiAsync(async () => {
-			await StopChildAsync();
-			StartChild();
-		}));
-		Menu.Items.Add("打开日志目录", null, async (_, _) => await UiAsync(() => {
-			string path = Path.Combine(State, "logs");
-			Directory.CreateDirectory(path);
-			Open(path);
-			return Task.CompletedTask;
-		}));
-		Menu.Items.Add("完整退出", null, async (_, _) => await UiAsync(async () => {
-			await StopChildAsync();
-			ExitThread();
-		}));
-		Icon.DoubleClick += async (_, _) => await UiAsync(OpenAsync);
+		Port = port;
+		PublicUrl = public_url;
+		Territory = territory;
+
+		var base_uri = new Uri($"http://127.0.0.1:{port}");
+		Client = new() { BaseAddress = base_uri, Timeout = TimeSpan.FromSeconds(6) };
+		StatusClient = new(new HttpClientHandler { CookieContainer = new CookieContainer(), AllowAutoRedirect = true }) { BaseAddress = base_uri, Timeout = TimeSpan.FromSeconds(5) };
+
+		AppIcon = MioTheme.LoadAppIcon();
+		Avatar = MioTheme.LoadAvatar();
+
+		Menu = new ContextMenuStrip {
+			Renderer = new MioMenuRenderer(),
+			ShowImageMargin = false,
+			Font = new Font("Microsoft YaHei UI", 9.3f),
+			Padding = new Padding(4, 6, 4, 6)
+		};
+
+		HeaderItem = new ToolStripMenuItem($"御坂澪 · ProjectMio  (:{port})") {
+			Enabled = false,
+			Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold)
+		};
+		Menu.Items.Add(HeaderItem);
+		Menu.Items.Add(new ToolStripSeparator());
+
+		var open_item = new ToolStripMenuItem("打开本机 WebUI", null, async (_, _) => await UiAsync(OpenAsync)) {
+			Font = new Font("Microsoft YaHei UI", 9.3f, FontStyle.Bold)
+		};
+		Menu.Items.Add(open_item);
+		if (!string.IsNullOrWhiteSpace(PublicUrl)) {
+			Menu.Items.Add(new ToolStripMenuItem($"打开公网 ({new Uri(PublicUrl).Host})", null, (_, _) => Open(PublicUrl)));
+		}
+		Menu.Items.Add(new ToolStripMenuItem("查看运行状态面板", null, async (_, _) => await Popup.ToggleNearTrayAsync()));
+		Menu.Items.Add(new ToolStripSeparator());
+		if (!string.IsNullOrWhiteSpace(Territory)) {
+			string territory_dir = Territory;
+			Menu.Items.Add(new ToolStripMenuItem($"打开澪的领地 ({territory_dir})", null, (_, _) => {
+				Directory.CreateDirectory(territory_dir);
+				Open(territory_dir);
+			}));
+		}
+		Menu.Items.Add(new ToolStripMenuItem("打开日志目录", null, (_, _) => OpenLogs()));
+		Menu.Items.Add(new ToolStripMenuItem("重启宿主", null, async (_, _) => await UiAsync(RestartChildAsync)));
+		Menu.Items.Add(new ToolStripSeparator());
+		Menu.Items.Add(new ToolStripMenuItem("完整退出 ProjectMio", null, async (_, _) => await UiAsync(QuitAsync)) { Tag = "danger" });
+
+		Popup = new StatusPopupForm(
+			AppIcon,
+			Avatar,
+			port,
+			PublicUrl,
+			Territory,
+			FetchStatusAsync,
+			OpenAsync,
+			string.IsNullOrWhiteSpace(PublicUrl) ? null : () => Open(PublicUrl),
+			string.IsNullOrWhiteSpace(Territory) ? null : () => { Directory.CreateDirectory(Territory); Open(Territory); },
+			RestartChildAsync,
+			OpenLogs,
+			QuitAsync);
+
+		Icon = new() {
+			Text = $"御坂澪 · ProjectMio (:{port})",
+			Icon = AppIcon,
+			ContextMenuStrip = Menu
+		};
+		Icon.MouseClick += async (_, e) => {
+			if (e.Button == MouseButtons.Left) {
+				await Popup.ToggleNearTrayAsync();
+			}
+		};
+		Icon.DoubleClick += async (_, _) => {
+			Popup.Hide();
+			await UiAsync(OpenAsync);
+		};
+
 		Monitor.Tick += (_, _) => {
 			if (Child is { HasExited: true }) {
 				bool restart = Child.ExitCode == 75;
+				int code = Child.ExitCode;
 				Child.Dispose();
 				Child = null;
+				StatusAuthenticated = false;
 				if (restart) {
 					StartChild();
 				}
+				else if (code != 0) {
+					Icon.ShowBalloonTip(3500, "ProjectMio 宿主已停止", $"宿主退出（代码 {code}），可从托盘点击「重启宿主」。", ToolTipIcon.Warning);
+				}
 			}
 		};
+
 		StartChild();
 		Icon.Visible = true;
 		Monitor.Start();
 		_ = AutoOpenOnStartAsync();
+	}
+
+	private void OpenLogs() {
+		string path = Path.Combine(State, "logs");
+		Directory.CreateDirectory(path);
+		Open(path);
+	}
+
+	private async Task RestartChildAsync() {
+		StatusAuthenticated = false;
+		await StopChildAsync();
+		StartChild();
+		Icon.ShowBalloonTip(2500, "御坂澪 · ProjectMio", "正在重启本地宿主进程…", ToolTipIcon.Info);
+	}
+
+	private async Task QuitAsync() {
+		await StopChildAsync();
+		ExitThread();
+	}
+
+	private async Task<JsonObject?> FetchStatusAsync() {
+		try {
+			if (!StatusAuthenticated) {
+				string secret_file = Path.Combine(State, "tray.secret");
+				if (!File.Exists(secret_file)) {
+					return null;
+				}
+				using var req = new HttpRequestMessage(HttpMethod.Post, "/api/auth/tray-ticket");
+				req.Headers.Add("X-Mio-Tray-Secret", (await File.ReadAllTextAsync(secret_file)).Trim());
+				using HttpResponseMessage ticket_resp = await StatusClient.SendAsync(req);
+				if (!ticket_resp.IsSuccessStatusCode) {
+					return null;
+				}
+				JsonObject? ticket = await ticket_resp.Content.ReadFromJsonAsync<JsonObject>();
+				string? login_url = ticket?["login_url"]?.ToString();
+				if (string.IsNullOrWhiteSpace(login_url)) {
+					return null;
+				}
+				using HttpResponseMessage redeem = await StatusClient.GetAsync(login_url);
+				if (!redeem.IsSuccessStatusCode) {
+					return null;
+				}
+				StatusAuthenticated = true;
+			}
+			using HttpResponseMessage response = await StatusClient.GetAsync("/api/status");
+			if (response.StatusCode == HttpStatusCode.Unauthorized) {
+				StatusAuthenticated = false;
+				return null;
+			}
+			return response.IsSuccessStatusCode ? await response.Content.ReadFromJsonAsync<JsonObject>() : null;
+		}
+		catch {
+			StatusAuthenticated = false;
+			return null;
+		}
 	}
 
 	private async Task AutoOpenOnStartAsync() {
@@ -58,6 +186,8 @@ internal sealed class TrayApplication : ApplicationContext {
 				if (File.Exists(secret)) {
 					using HttpResponseMessage probe = await Client.GetAsync("/api/auth/bootstrap-status");
 					if (probe.IsSuccessStatusCode) {
+						HeaderItem.Text = $"御坂澪 · 运行中 (:{Port})";
+						Icon.ShowBalloonTip(2500, "御坂澪已上线", "左键单击托盘看状态，双击随时打开工作台。", ToolTipIcon.Info);
 						await OpenAsync();
 						return;
 					}
@@ -100,7 +230,7 @@ internal sealed class TrayApplication : ApplicationContext {
 			await action();
 		}
 		catch (Exception error) {
-			MessageBox.Show(error.Message, "ProjectMio");
+			Icon.ShowBalloonTip(3500, "ProjectMio 提示", error.Message, ToolTipIcon.Warning);
 		}
 		finally {
 			Menu.Enabled = true;
@@ -150,9 +280,13 @@ internal sealed class TrayApplication : ApplicationContext {
 	protected override void Dispose(bool disposing) {
 		if (disposing) {
 			Monitor.Dispose();
+			Popup.Dispose();
 			Icon.Dispose();
 			Menu.Dispose();
 			Client.Dispose();
+			StatusClient.Dispose();
+			Avatar?.Dispose();
+			AppIcon.Dispose();
 			Child?.Dispose();
 		}
 		base.Dispose(disposing);

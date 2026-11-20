@@ -17,7 +17,8 @@ internal static class Program {
 			using var mutex = new Mutex(true, "Mio.Tray." + key, out bool first);
 			int port = new Uri(settings.ListenUrl).Port;
 			if (first) {
-				using var tray = new TrayApplication(path, state, port);
+				string? public_url = settings.PublicOrigins.FirstOrDefault(origin => !string.IsNullOrWhiteSpace(origin));
+				using var tray = new TrayApplication(path, state, port, public_url, settings.TerritoryRoot);
 				Application.Run(tray);
 			}
 			else {
@@ -25,7 +26,7 @@ internal static class Program {
 			}
 		}
 		catch (Exception error) {
-			MessageBox.Show(error.Message, "ProjectMio");
+			MessageBox.Show(error.Message, "御坂澪 · ProjectMio", MessageBoxButtons.OK, MessageBoxIcon.Warning);
 		}
 	}
 
@@ -42,5 +43,7 @@ internal static class Program {
 	private sealed class TraySettings {
 		public string ListenUrl { get; init; } = "http://127.0.0.1:18765";
 		public string StateDirectory { get; init; } = "runtime";
+		public string[] PublicOrigins { get; init; } = [];
+		public string? TerritoryRoot { get; init; }
 	}
 }

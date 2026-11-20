@@ -69,7 +69,8 @@ internal static class Observatory {
 		admin.MapGet("/persona", (Database db, MioConfiguration config) => {
 			using SqlSession session = db.Open();
 			JsonObject? latest = session.One("SELECT * FROM persona_versions ORDER BY version DESC LIMIT 1");
-			bool image = File.Exists(ImagePath(config));
+			string? image_path = ImagePath(db, config);
+			bool image = image_path is not null;
 			return new { CurrentVersion = (long?)latest?["version"] ?? 0, Body = (string?)latest?["body"] ?? "", EditorKind = latest?["editor_kind"], EditorAccountId = latest?["editor_account_id"], EditorUsername = latest?["editor_username"], Reason = latest?["reason"], UpdatedAt = latest?["created_at"], HasReferenceImage = image, ReferenceImageUrl = image ? "/api/persona/reference-image" : null };
 		});
 		admin.MapGet("/persona/versions", (Database db) => {
@@ -78,7 +79,15 @@ internal static class Observatory {
 		});
 		owner.MapPut("/persona", (HttpContext ctx, Database db, AuditService audit, JsonObject body) => SavePersona(ctx, db, audit, body, false));
 		owner.MapPost("/persona/rollback", (HttpContext ctx, Database db, AuditService audit, JsonObject body) => SavePersona(ctx, db, audit, body, true));
-		admin.MapGet("/persona/reference-image", (MioConfiguration config) => File.Exists(ImagePath(config)) ? Results.File(ImagePath(config), "image/jpeg") : throw DomainError.Missing());
+		admin.MapGet("/persona/reference-image", (HttpContext ctx, Database db, MioConfiguration config) => {
+			string? path = ImagePath(db, config);
+			if (path is null) {
+				throw DomainError.Missing();
+			}
+			ctx.Response.Headers.CacheControl = "no-cache";
+			string mime = Path.GetExtension(path).Equals(".png", StringComparison.OrdinalIgnoreCase) ? "image/png" : "image/jpeg";
+			return Results.File(path, mime);
+		});
 		admin.MapGet("/initiative/poi", (Database db, bool? include_archived) => {
 			using SqlSession session = db.Open();
 			return new { Items = session.Rows("SELECT * FROM poi_items WHERE status!='archived' OR $p0 ORDER BY priority DESC,last_touched_at DESC", include_archived ?? false) };
@@ -130,10 +139,14 @@ internal static class Observatory {
 		admin.MapGet("/audit-logs", (AuditService audit, string? actor, string? action, string? target_type, int? limit) => new { Items = audit.Query(actor, action, target_type, limit ?? 80) });
 	}
 
-	private static string ImagePath(MioConfiguration config) {
+	private static string? ImagePath(Database db, MioConfiguration config) {
 		string web = Path.GetFullPath(config.WebDistPath);
-		string asset = Path.Combine(web, "assets", "mio-full.jpg");
-		return File.Exists(asset) ? asset : Path.GetFullPath(Path.Combine("web", "assets", "mio-full.jpg"));
+		return new[] {
+			Path.Combine(db.DirectoryPath, "persona-reference.png"),
+			Path.Combine(db.DirectoryPath, "mio-full.jpg"),
+			Path.Combine(web, "assets", "mio-full.jpg"),
+			Path.GetFullPath(Path.Combine("web", "assets", "mio-full.jpg"))
+		}.FirstOrDefault(File.Exists);
 	}
 
 	private static JsonObject SavePersona(HttpContext ctx, Database db, AuditService audit, JsonObject body, bool rollback) {
