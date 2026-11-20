@@ -268,9 +268,8 @@
   };
 
   const ROLE_LABEL = {
-    superadmin: 'SuperAdmin · 全权协作者',
-    root: '系统 Root',
-    owner: 'Owner · 管理员',
+    root: 'Root · 最高全权',
+    owner: 'Owner · 主陪伴者',
     trusted: 'Trusted · 信任伙伴',
     guest: 'Guest · 访客'
   };
@@ -306,22 +305,21 @@
   };
 
   function isAdmin() {
-    return S.me?.role === 'superadmin' || S.me?.role === 'owner' || S.me?.role === 'root';
+    return S.me?.role === 'owner' || S.me?.role === 'root';
   }
 
   function canEditPersona() {
-    return S.me?.role === 'superadmin' || S.me?.role === 'owner';
+    return S.me?.role === 'owner' || S.me?.role === 'root';
   }
 
   function canManageAdmin() {
-    return S.me?.role === 'superadmin' || S.me?.role === 'root';
+    return S.me?.role === 'root';
   }
 
   function allowedViews() {
     const role = S.me?.role;
-    if (role === 'superadmin') return ['chat', 'observatory', 'approvals', 'system', 'admin'];
+    if (role === 'root') return ['chat', 'observatory', 'approvals', 'system', 'admin'];
     if (role === 'owner') return ['chat', 'observatory', 'approvals', 'system'];
-    if (role === 'root') return ['observatory', 'approvals', 'system', 'admin'];
     if (role === 'trusted') return ['chat', 'system'];
     return ['chat'];
   }
@@ -1785,7 +1783,7 @@
         list.append(h('p', { class: 'empty-mini' }, '当前条件下暂无操作审计记录。'));
       } else {
         for (const row of items) {
-          const roleCls = row.actor_role === 'superadmin' ? 'ok' : row.actor_role === 'mio' ? 'warn' : '';
+          const roleCls = row.actor_role === 'root' ? 'ok' : row.actor_role === 'mio' ? 'warn' : '';
           list.append(h('div', { class: 'row' },
             h('div', { class: 'row-main' },
               h('b', null, row.summary || row.action),

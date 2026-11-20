@@ -27,7 +27,7 @@ internal sealed class SocketHub(Database db, ApprovalService approvals, IHostApp
 	}
 
 	public void AdminEvent(string name, object data) {
-		Publish(name, data, user => user.IsInRole("superadmin") || user.IsInRole("owner") || user.IsInRole("root"));
+		Publish(name, data, user => user.IsInRole("owner") || user.IsInRole("root"));
 	}
 
 	private byte[] Encode(string name, object data) {
@@ -43,7 +43,7 @@ internal sealed class SocketHub(Database db, ApprovalService approvals, IHostApp
 
 	public void ConversationEvent(string name, string conversation_id, object data, bool include_root = false) {
 		using SqlSession session = db.Open();
-		Publish(name, data, user => (include_root && (user.IsInRole("root") || user.IsInRole("superadmin"))) || ChatRepository.CanRead(session, user.FindFirstValue(ClaimTypes.Role)!, user.FindFirstValue("person_id"), conversation_id));
+		Publish(name, data, user => (include_root && user.IsInRole("root")) || ChatRepository.CanRead(session, user.FindFirstValue(ClaimTypes.Role)!, user.FindFirstValue("person_id"), conversation_id));
 	}
 
 	public async Task ConnectAsync(HttpContext context) {
@@ -54,7 +54,7 @@ internal sealed class SocketHub(Database db, ApprovalService approvals, IHostApp
 		using var cancel = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, lifetime.ApplicationStopping);
 		var peer = new Peer(context.User);
 		using (SqlSession session = db.Open()) {
-			peer.Queue.Writer.TryWrite(Encode("hello", new { ServerVersion = "1.0.0", Role = context.Role(), UnreadApprovals = context.Role() is "superadmin" or "root" or "owner" ? session.Count("SELECT count(*) FROM approvals WHERE status='pending' AND expires_at>$p0", db.Now) : 0 }));
+			peer.Queue.Writer.TryWrite(Encode("hello", new { ServerVersion = "1.0.0", Role = context.Role(), UnreadApprovals = context.Role() is "root" or "owner" ? session.Count("SELECT count(*) FROM approvals WHERE status='pending' AND expires_at>$p0", db.Now) : 0 }));
 		}
 		Peers.TryAdd(peer, 0);
 		Task writer = WriteAsync(peer, socket, cancel.Token);

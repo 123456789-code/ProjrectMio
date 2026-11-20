@@ -34,8 +34,8 @@ public sealed class Database {
 	private static void MigrateSchema(SqlSession session) {
 		string accounts_sql = session.One("SELECT sql FROM sqlite_master WHERE type='table' AND name='accounts'")?.Optional("sql") ?? "";
 		string persona_sql = session.One("SELECT sql FROM sqlite_master WHERE type='table' AND name='persona_versions'")?.Optional("sql") ?? "";
-		bool upgrade_accounts = !accounts_sql.Contains("'superadmin'", StringComparison.Ordinal);
-		bool upgrade_persona = !persona_sql.Contains("editor_account_id", StringComparison.Ordinal);
+		bool upgrade_accounts = accounts_sql.Contains("'superadmin'", StringComparison.Ordinal) || accounts_sql.Contains("(role='root')=(person_id IS NULL)", StringComparison.Ordinal);
+		bool upgrade_persona = !persona_sql.Contains("editor_account_id", StringComparison.Ordinal) || persona_sql.Contains("'superadmin'", StringComparison.Ordinal);
 		if (!upgrade_accounts && !upgrade_persona) {
 			return;
 		}
@@ -44,47 +44,65 @@ public sealed class Database {
 			session.Begin();
 			if (upgrade_accounts) {
 				session.Execute("""
-					CREATE TABLE accounts_v2 (
+					CREATE TABLE accounts_v3 (
 						account_id TEXT PRIMARY KEY NOT NULL,
 						username TEXT NOT NULL UNIQUE,
 						password_hash BLOB NOT NULL,
 						password_salt BLOB NOT NULL,
-						role TEXT NOT NULL CHECK (role IN ('superadmin','root','owner','trusted','guest')),
-						person_id TEXT REFERENCES persons(person_id) CHECK ((role='root')=(person_id IS NULL)),
+						role TEXT NOT NULL CHECK (role IN ('root','owner','trusted','guest')),
+						person_id TEXT REFERENCES persons(person_id) CHECK (role='root' OR person_id IS NOT NULL),
 						session_epoch INTEGER NOT NULL DEFAULT 1,
 						disabled INTEGER NOT NULL DEFAULT 0,
 						created_at TEXT NOT NULL,
 						updated_at TEXT NOT NULL
 					);
-					INSERT INTO accounts_v2 SELECT account_id,username,password_hash,password_salt,role,person_id,session_epoch,disabled,created_at,updated_at FROM accounts;
+					INSERT INTO accounts_v3
+					SELECT account_id,username,password_hash,password_salt,
+						CASE WHEN role='superadmin' THEN 'root' ELSE role END,
+						person_id,session_epoch,disabled,created_at,updated_at
+					FROM accounts;
 					DROP TABLE accounts;
-					ALTER TABLE accounts_v2 RENAME TO accounts;
+					ALTER TABLE accounts_v3 RENAME TO accounts;
 					""");
 			}
 			if (upgrade_persona) {
+				bool had_editor_columns = persona_sql.Contains("editor_account_id", StringComparison.Ordinal);
 				JsonObject? owner = session.One("SELECT account_id,username FROM accounts WHERE role='owner' ORDER BY created_at LIMIT 1");
 				session.Execute("""
-					CREATE TABLE persona_versions_v2 (
+					CREATE TABLE persona_versions_v3 (
 						version INTEGER PRIMARY KEY AUTOINCREMENT,
 						body TEXT NOT NULL,
-						editor_kind TEXT NOT NULL CHECK (editor_kind IN ('superadmin','root','owner','mio','migration')),
+						editor_kind TEXT NOT NULL CHECK (editor_kind IN ('root','owner','mio','migration')),
 						editor_account_id TEXT REFERENCES accounts(account_id),
 						editor_username TEXT,
 						reason TEXT NOT NULL,
 						parent_version INTEGER,
 						created_at TEXT NOT NULL
 					);
-					INSERT INTO persona_versions_v2(version,body,editor_kind,editor_account_id,editor_username,reason,parent_version,created_at)
-					SELECT version,body,editor_kind,
-						CASE WHEN editor_kind='owner' THEN $p0 ELSE NULL END,
-						CASE WHEN editor_kind='owner' THEN $p1 WHEN editor_kind='mio' THEN '御坂澪' ELSE editor_kind END,
-						reason,parent_version,created_at
-					FROM persona_versions;
-					DROP TABLE persona_versions;
-					ALTER TABLE persona_versions_v2 RENAME TO persona_versions;
-					""", owner?.Optional("account_id"), owner?.Optional("username") ?? "owner");
+					""");
+				if (had_editor_columns) {
+					session.Execute("""
+						INSERT INTO persona_versions_v3(version,body,editor_kind,editor_account_id,editor_username,reason,parent_version,created_at)
+						SELECT version,body,
+							CASE WHEN editor_kind='superadmin' THEN 'root' ELSE editor_kind END,
+							editor_account_id,editor_username,reason,parent_version,created_at
+						FROM persona_versions;
+						""");
+				}
+				else {
+					session.Execute("""
+						INSERT INTO persona_versions_v3(version,body,editor_kind,editor_account_id,editor_username,reason,parent_version,created_at)
+						SELECT version,body,editor_kind,
+							CASE WHEN editor_kind='owner' THEN $p0 ELSE NULL END,
+							CASE WHEN editor_kind='owner' THEN $p1 WHEN editor_kind='mio' THEN '御坂澪' ELSE editor_kind END,
+							reason,parent_version,created_at
+						FROM persona_versions;
+						""", owner?.Optional("account_id"), owner?.Optional("username") ?? "owner");
+				}
+				session.Execute("DROP TABLE persona_versions; ALTER TABLE persona_versions_v3 RENAME TO persona_versions;");
 			}
-			session.Execute("PRAGMA user_version=2");
+			session.Execute("UPDATE audit_logs SET actor_role='root' WHERE actor_role='superadmin'");
+			session.Execute("PRAGMA user_version=3");
 			session.Commit();
 		}
 		finally {

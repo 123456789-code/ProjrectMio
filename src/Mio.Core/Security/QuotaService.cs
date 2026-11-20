@@ -18,7 +18,7 @@ public sealed class QuotaService(Database db, TimeZoneInfo zone) {
 			}
 			string? role = person?.Optional("role");
 			string? id = person?.Optional("person_id");
-			if (category == "chat" && role == "root") {
+			if (category == "chat" && role == "root" && id is null) {
 				return false;
 			}
 			bool shared = category == "chat" && (role is "trusted" or "guest") && ((bool?)person?["use_shared_pool"] ?? (role == "guest"));

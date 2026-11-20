@@ -140,7 +140,7 @@ internal static class Observatory {
 		string role = ctx.Role();
 		string account_id = ctx.AccountId();
 		string username = ctx.Username(db);
-		string editor_kind = role is "superadmin" or "root" or "owner" ? role : "owner";
+		string editor_kind = role is "root" or "owner" ? role : "owner";
 		JsonObject saved = db.Write(session => {
 			string text = rollback ? session.One("SELECT body FROM persona_versions WHERE version=$p0", body["target_version"])?.Required("body") ?? throw DomainError.Missing() : body.Required("body");
 			return session.One("INSERT INTO persona_versions(body,editor_kind,editor_account_id,editor_username,reason,parent_version,created_at) VALUES($p0,$p1,$p2,$p3,$p4,(SELECT max(version) FROM persona_versions),$p5) RETURNING *", text, editor_kind, account_id, username, body.Required("reason"), db.Now)!;

@@ -51,16 +51,16 @@ internal static class AuthApi {
 		api.MapGet("/auth/me", (HttpContext ctx, Database db, ApprovalService approvals) => {
 			using SqlSession session = db.Open();
 			JsonObject me = session.One(IdentityRepository.PROFILE + " WHERE a.account_id=$p0", ctx.AccountId())!;
-			bool admin = ctx.Role() is "superadmin" or "root" or "owner";
+			bool admin = ctx.Role() is "root" or "owner";
 			me["unread_approvals"] = admin ? session.Count("SELECT count(*) FROM approvals WHERE status='pending' AND expires_at>$p0", db.Now) : 0;
 			me["active_auto_approval"] = admin ? approvals.Active()?.SelectFields("window_id", "scope", "expires_at") : null;
 			return me;
 		});
 		api.MapGet("/ws", async (HttpContext ctx, SocketHub hub) => await hub.ConnectAsync(ctx));
 		ChatApi.Map(api);
-		RouteGroupBuilder admin = api.Roles("superadmin", "owner", "root");
-		ManagementApi.Map(api.Roles("superadmin", "root"));
-		Observatory.Map(admin, api.Roles("superadmin", "owner"));
-		ControlApi.Map(admin, api.Roles("superadmin", "root", "owner", "trusted"));
+		RouteGroupBuilder admin = api.Roles("owner", "root");
+		ManagementApi.Map(api.Roles("root"));
+		Observatory.Map(admin, admin);
+		ControlApi.Map(admin, api.Roles("root", "owner", "trusted"));
 	}
 }

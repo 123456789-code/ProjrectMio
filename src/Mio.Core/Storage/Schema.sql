@@ -16,8 +16,8 @@ CREATE TABLE IF NOT EXISTS accounts (
 	username TEXT NOT NULL UNIQUE,
 	password_hash BLOB NOT NULL,
 	password_salt BLOB NOT NULL,
-	role TEXT NOT NULL CHECK (role IN ('superadmin','root','owner','trusted','guest')),
-	person_id TEXT REFERENCES persons(person_id) CHECK ((role='root')=(person_id IS NULL)),
+	role TEXT NOT NULL CHECK (role IN ('root','owner','trusted','guest')),
+	person_id TEXT REFERENCES persons(person_id) CHECK (role='root' OR person_id IS NOT NULL),
 	session_epoch INTEGER NOT NULL DEFAULT 1,
 	disabled INTEGER NOT NULL DEFAULT 0,
 	created_at TEXT NOT NULL,
@@ -108,7 +108,7 @@ CREATE TABLE IF NOT EXISTS attachments (
 CREATE TABLE IF NOT EXISTS persona_versions (
 	version INTEGER PRIMARY KEY AUTOINCREMENT,
 	body TEXT NOT NULL,
-	editor_kind TEXT NOT NULL CHECK (editor_kind IN ('superadmin','root','owner','mio','migration')),
+	editor_kind TEXT NOT NULL CHECK (editor_kind IN ('root','owner','mio','migration')),
 	editor_account_id TEXT REFERENCES accounts(account_id),
 	editor_username TEXT,
 	reason TEXT NOT NULL,
@@ -293,4 +293,4 @@ CREATE TRIGGER IF NOT EXISTS message_update AFTER UPDATE OF content_text,sender_
 	INSERT INTO messages_fts(messages_fts,rowid,content_text,sender_display_name) VALUES('delete',old.rowid,old.content_text,old.sender_display_name);
 	INSERT INTO messages_fts(rowid,content_text,sender_display_name) VALUES(new.rowid,new.content_text,new.sender_display_name);
 END;
-PRAGMA user_version=2;
+PRAGMA user_version=3;

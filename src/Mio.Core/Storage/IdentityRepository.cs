@@ -16,7 +16,8 @@ public sealed class IdentityRepository(Database db) {
 			if (initialize && session.Count("SELECT count(*) FROM accounts WHERE role=$p0", role) > 0) {
 				throw DomainError.Conflict("角色已初始化");
 			}
-			string? person_id = role == "root" ? null : input.Optional("person_id") ?? CreatePerson(session, input.Optional("display_name") ?? username, input.Optional("preferred_name"));
+			bool root_with_person = role == "root" && (input.Optional("person_id") is not null || input.Flag("with_person") == true || !string.IsNullOrWhiteSpace(input.Optional("display_name")));
+			string? person_id = role == "root" && !root_with_person ? null : input.Optional("person_id") ?? CreatePerson(session, input.Optional("display_name") ?? username, input.Optional("preferred_name"));
 			string id = Database.Id();
 			byte[] salt = RandomNumberGenerator.GetBytes(16);
 			session.Execute("INSERT INTO accounts(account_id,username,password_hash,password_salt,role,person_id,created_at,updated_at) VALUES($p0,$p1,$p2,$p3,$p4,$p5,$p6,$p6)", id, username, Hash(password, salt), salt, role, person_id, db.Now);
@@ -55,7 +56,7 @@ public sealed class IdentityRepository(Database db) {
 		return db.Write(session => {
 			Account account = new Repository<Account>().Get(session, id) ?? throw DomainError.Missing();
 			string role = input.Optional("role") ?? account.Role;
-			string? person = role == "root" ? null : account.PersonId ?? CreatePerson(session, account.Username, null);
+			string? person = role == "root" ? account.PersonId : account.PersonId ?? CreatePerson(session, account.Username, null);
 			string? password = input.Optional("password");
 			byte[] salt = password is null ? account.PasswordSalt : RandomNumberGenerator.GetBytes(16);
 			session.Execute("UPDATE accounts SET role=$p1,person_id=$p2,password_hash=$p3,password_salt=$p4,disabled=$p5,updated_at=$p6,session_epoch=session_epoch+1 WHERE account_id=$p0",

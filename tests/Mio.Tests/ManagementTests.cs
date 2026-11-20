@@ -64,15 +64,17 @@ public sealed class ManagementTests {
 		Assert.Single((await Read(await owner.GetAsync("/api/memory/facts?include_inactive=true")))["items"]!.AsArray());
 		Assert.Equal("trace", (string?)(await Read(await owner.GetAsync("/api/traces?conversation_id=conv:owner")))["items"]?[0]?["trace_id"]);
 		Assert.Equal("test input", (string?)(await Read(await owner.GetAsync("/api/traces/trace")))["model_input"]?["context_header"]);
-		Assert.Equal(HttpStatusCode.Forbidden, (await root.PutAsJsonAsync("/api/persona", new { Body = "no", Reason = "role" }, Database.Json)).StatusCode);
+		JsonObject root_edit = await Read(await root.PutAsJsonAsync("/api/persona", new { Body = "root-edit", Reason = "root" }, Database.Json));
+		Assert.Equal("root", root_edit.Required("editor_kind"));
+		Assert.Equal("root", root_edit.Required("editor_username"));
 		foreach (string version in new[] { "first", "second" }) {
 			await Read(await owner.PutAsJsonAsync("/api/persona", new { Body = version, Reason = "edit" }, Database.Json));
 		}
-		JsonObject restored = await Read(await owner.PostAsJsonAsync("/api/persona/rollback", new { TargetVersion = 1, Reason = "restore" }, Database.Json));
-		Assert.Equal(3, (int?)restored["version"]);
-		Assert.Equal(2, (int?)restored["parent_version"]);
+		JsonObject restored = await Read(await owner.PostAsJsonAsync("/api/persona/rollback", new { TargetVersion = 2, Reason = "restore" }, Database.Json));
+		Assert.Equal(4, (int?)restored["version"]);
+		Assert.Equal(3, (int?)restored["parent_version"]);
 		Assert.Equal("first", (await Read(await owner.GetAsync("/api/persona"))).Required("body"));
-		Assert.Equal(3, (await Read(await owner.GetAsync("/api/persona/versions")))["items"]!.AsArray().Count);
+		Assert.Equal(4, (await Read(await owner.GetAsync("/api/persona/versions")))["items"]!.AsArray().Count);
 		JsonObject poi = await Read(await owner.PostAsJsonAsync("/api/initiative/poi", new { Title = "explore" }, Database.Json));
 		string route = "/api/initiative/poi/" + poi.Required("poi_id");
 		await Read(await owner.PatchAsJsonAsync(route, new { Status = "archived" }, Database.Json));

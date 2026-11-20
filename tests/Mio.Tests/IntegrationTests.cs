@@ -30,7 +30,7 @@ public sealed class IntegrationTests {
 		Assert.Equal(HttpStatusCode.OK, (await trusted.GetAsync("/api/status")).StatusCode);
 		Assert.Equal(HttpStatusCode.Forbidden, (await guest.GetAsync("/api/status")).StatusCode);
 		Assert.Equal(HttpStatusCode.Forbidden, (await owner.GetAsync("/api/admin/overview")).StatusCode);
-		Assert.Empty((await Body(await root.GetAsync("/api/conversations")))["items"]!.AsArray());
+		Assert.False((bool)(await Body(await root.GetAsync("/api/conversations")))["items"]!.AsArray().Single(item => (string?)item?["conversation_id"] == "conv:owner")!["can_send"]!);
 		JsonObject me = await Body(await guest.GetAsync("/api/auth/me"));
 		Assert.Equal("guest", (string?)me["role"]);
 		Assert.Equal(HttpStatusCode.Forbidden, (await guest.GetAsync("/api/conversations/conv:owner/messages")).StatusCode);
