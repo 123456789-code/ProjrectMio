@@ -51,12 +51,27 @@ internal sealed class TrayApplication : ApplicationContext {
 		Menu.Items.Add(HeaderItem);
 		Menu.Items.Add(new ToolStripSeparator());
 
+		Popup = new StatusPopupForm(
+			AppIcon,
+			Avatar,
+			port,
+			PublicUrl,
+			Territory,
+			FetchStatusAsync,
+			OpenAsync,
+			string.IsNullOrWhiteSpace(PublicUrl) ? null : () => Open(PublicUrl),
+			string.IsNullOrWhiteSpace(Territory) ? null : () => { Directory.CreateDirectory(Territory); Open(Territory); },
+			RestartChildAsync,
+			OpenLogs,
+			QuitAsync);
+
 		var open_item = new ToolStripMenuItem("打开本机 WebUI", null, async (_, _) => await UiAsync(OpenAsync)) {
 			Font = new Font("Microsoft YaHei UI", 9.3f, FontStyle.Bold)
 		};
 		Menu.Items.Add(open_item);
 		if (!string.IsNullOrWhiteSpace(PublicUrl)) {
-			Menu.Items.Add(new ToolStripMenuItem($"打开公网 ({new Uri(PublicUrl).Host})", null, (_, _) => Open(PublicUrl)));
+			string public_url_target = PublicUrl;
+			Menu.Items.Add(new ToolStripMenuItem($"打开公网 ({new Uri(public_url_target).Host})", null, (_, _) => Open(public_url_target)));
 		}
 		Menu.Items.Add(new ToolStripMenuItem("查看运行状态面板", null, async (_, _) => await Popup.ToggleNearTrayAsync()));
 		Menu.Items.Add(new ToolStripSeparator());
@@ -71,20 +86,6 @@ internal sealed class TrayApplication : ApplicationContext {
 		Menu.Items.Add(new ToolStripMenuItem("重启宿主", null, async (_, _) => await UiAsync(RestartChildAsync)));
 		Menu.Items.Add(new ToolStripSeparator());
 		Menu.Items.Add(new ToolStripMenuItem("完整退出 ProjectMio", null, async (_, _) => await UiAsync(QuitAsync)) { Tag = "danger" });
-
-		Popup = new StatusPopupForm(
-			AppIcon,
-			Avatar,
-			port,
-			PublicUrl,
-			Territory,
-			FetchStatusAsync,
-			OpenAsync,
-			string.IsNullOrWhiteSpace(PublicUrl) ? null : () => Open(PublicUrl),
-			string.IsNullOrWhiteSpace(Territory) ? null : () => { Directory.CreateDirectory(Territory); Open(Territory); },
-			RestartChildAsync,
-			OpenLogs,
-			QuitAsync);
 
 		Icon = new() {
 			Text = $"御坂澪 · ProjectMio (:{port})",

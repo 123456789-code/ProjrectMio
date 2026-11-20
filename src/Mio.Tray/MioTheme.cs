@@ -90,7 +90,7 @@ internal sealed class MioMenuRenderer : ToolStripProfessionalRenderer {
 	}
 
 	protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e) {
-		e.TextColor = !e.Item.Enabled ? MioTheme.InkMuted : (e.Item.Tag as string == "danger" ? MioTheme.Danger : e.Item.Selected ? MioTheme.SailorBlue : MioTheme.Ink);
+		e.TextColor = !e.Item.Enabled ? MioTheme.InkMuted : ((e.Item.Tag as string) == "danger" ? MioTheme.Danger : e.Item.Selected ? MioTheme.SailorBlue : MioTheme.Ink);
 		base.OnRenderItemText(e);
 	}
 
