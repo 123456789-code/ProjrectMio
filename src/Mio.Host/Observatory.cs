@@ -37,19 +37,25 @@ internal static class Observatory {
 			JsonNode config = RuntimeConfig.Read(session)["memory"]!;
 			return new { Items = rows.Select(row => Episode(row, db.Clock, config)).ToArray() };
 		});
-		admin.MapPatch("/memory/episodes/{episode_id}", async (string episode_id, JsonObject body, Database db, RuntimeConfig config, IAgentEngine engine) => {
+		admin.MapPatch("/memory/episodes/{episode_id}", async (HttpContext ctx, string episode_id, JsonObject body, Database db, RuntimeConfig config, IAgentEngine engine, AuditService audit) => {
 			JsonObject row = ManagementApi.Patch(db, "memory_episodes", "episode_id", episode_id, body, "pinned", "disabled", "vivid_text", "hazy_text", "faint_text", "importance");
 			if (body.Flag("disabled") == true) {
 				await engine.RotateScopeAsync(row.Required("audience_scope"), CancellationToken.None);
 			}
+			audit.RecordAccount(ctx.AccountId(), ctx.Username(db), ctx.Role(), "memory.episode.patch", "episode", episode_id, $"修改情景记忆：{row.Optional("title")}", body);
 			return Episode(row, db.Clock, config.Read()["memory"]!);
 		});
-		admin.MapPost("/memory/consolidate-now", (JsonObject? body, IEngineControl engine, CancellationToken token) => engine.ConsolidateAsync(body?.Flag("force") ?? false, token));
+		admin.MapPost("/memory/consolidate-now", async (HttpContext ctx, JsonObject? body, Database db, IEngineControl engine, AuditService audit, CancellationToken token) => {
+			bool force = body?.Flag("force") ?? false;
+			ConsolidationResult result = await engine.ConsolidateAsync(force, token);
+			audit.RecordAccount(ctx.AccountId(), ctx.Username(db), ctx.Role(), "memory.consolidate", "memory", null, $"手动触发记忆整理（force={force}，处理 {result.ProcessedMessages} 条）", new JsonObject { ["force"] = force, ["triggered"] = result.Triggered, ["processed_messages"] = result.ProcessedMessages });
+			return result;
+		});
 		admin.MapGet("/memory/facts", (Database db, string? scope, bool? include_inactive) => {
 			using SqlSession session = db.Open();
 			return new { Items = session.Rows("SELECT * FROM memory_facts WHERE ($p0 IS NULL OR audience_scope=$p0) AND (state='active' OR $p1) ORDER BY updated_at DESC", scope, include_inactive ?? false) };
 		});
-		admin.MapPatch("/memory/facts/{fact_id}", async (string fact_id, JsonObject body, Database db, IAgentEngine engine) => {
+		admin.MapPatch("/memory/facts/{fact_id}", async (HttpContext ctx, string fact_id, JsonObject body, Database db, IAgentEngine engine, AuditService audit) => {
 			if (body.Optional("state") is not (null or "active" or "disabled")) {
 				throw DomainError.Invalid("事实状态无效");
 			}
@@ -57,51 +63,71 @@ internal static class Observatory {
 			if (body.Optional("state") == "disabled") {
 				await engine.RotateScopeAsync(row.Required("audience_scope"), CancellationToken.None);
 			}
+			audit.RecordAccount(ctx.AccountId(), ctx.Username(db), ctx.Role(), "memory.fact.patch", "fact", fact_id, $"修改精确事实：{row.Optional("subject")}", body);
 			return row;
 		});
 		admin.MapGet("/persona", (Database db, MioConfiguration config) => {
 			using SqlSession session = db.Open();
 			JsonObject? latest = session.One("SELECT * FROM persona_versions ORDER BY version DESC LIMIT 1");
 			bool image = File.Exists(ImagePath(config));
-			return new { CurrentVersion = (long?)latest?["version"] ?? 0, Body = (string?)latest?["body"] ?? "", EditorKind = latest?["editor_kind"], Reason = latest?["reason"], UpdatedAt = latest?["created_at"], HasReferenceImage = image, ReferenceImageUrl = image ? "/api/persona/reference-image" : null };
+			return new { CurrentVersion = (long?)latest?["version"] ?? 0, Body = (string?)latest?["body"] ?? "", EditorKind = latest?["editor_kind"], EditorAccountId = latest?["editor_account_id"], EditorUsername = latest?["editor_username"], Reason = latest?["reason"], UpdatedAt = latest?["created_at"], HasReferenceImage = image, ReferenceImageUrl = image ? "/api/persona/reference-image" : null };
 		});
 		admin.MapGet("/persona/versions", (Database db) => {
 			using SqlSession session = db.Open();
 			return new { Items = session.Rows("SELECT * FROM persona_versions ORDER BY version DESC") };
 		});
-		owner.MapPut("/persona", (Database db, JsonObject body) => SavePersona(db, body, false));
-		owner.MapPost("/persona/rollback", (Database db, JsonObject body) => SavePersona(db, body, true));
+		owner.MapPut("/persona", (HttpContext ctx, Database db, AuditService audit, JsonObject body) => SavePersona(ctx, db, audit, body, false));
+		owner.MapPost("/persona/rollback", (HttpContext ctx, Database db, AuditService audit, JsonObject body) => SavePersona(ctx, db, audit, body, true));
 		admin.MapGet("/persona/reference-image", (MioConfiguration config) => File.Exists(ImagePath(config)) ? Results.File(ImagePath(config), "image/jpeg") : throw DomainError.Missing());
 		admin.MapGet("/initiative/poi", (Database db, bool? include_archived) => {
 			using SqlSession session = db.Open();
 			return new { Items = session.Rows("SELECT * FROM poi_items WHERE status!='archived' OR $p0 ORDER BY priority DESC,last_touched_at DESC", include_archived ?? false) };
 		});
-		admin.MapPost("/initiative/poi", (Database db, JsonObject body) => {
+		admin.MapPost("/initiative/poi", (HttpContext ctx, Database db, AuditService audit, JsonObject body) => {
 			using SqlSession session = db.Open();
-			JsonObject? item = session.One("INSERT INTO poi_items VALUES($p0,$p1,$p2,$p3,$p4,$p5,$p6,$p6,$p6) RETURNING *", Database.Id(), body.Required("title"), body.Optional("description") ?? "", body.Optional("status") ?? "active", body.Number("priority") ?? 50, body.Optional("notes") ?? "", db.Now);
+			JsonObject item = session.One("INSERT INTO poi_items VALUES($p0,$p1,$p2,$p3,$p4,$p5,$p6,$p6,$p6) RETURNING *", Database.Id(), body.Required("title"), body.Optional("description") ?? "", body.Optional("status") ?? "active", body.Number("priority") ?? 50, body.Optional("notes") ?? "", db.Now)!;
+			audit.RecordAccount(ctx.AccountId(), ctx.Username(db), ctx.Role(), "poi.create", "poi", item.Optional("poi_id"), $"新增兴趣点：{item.Optional("title")}", body);
 			return Results.Json(item, statusCode: 201);
 		});
-		admin.MapPatch("/initiative/poi/{poi_id}", (string poi_id, JsonObject body, Database db) => {
+		admin.MapPatch("/initiative/poi/{poi_id}", (HttpContext ctx, string poi_id, JsonObject body, Database db, AuditService audit) => {
+			JsonObject patch = body.DeepClone().AsObject();
 			body["last_touched_at"] = db.Now;
-			return ManagementApi.Patch(db, "poi_items", "poi_id", poi_id, body, "title", "description", "status", "priority", "notes", "last_touched_at");
+			JsonObject updated = ManagementApi.Patch(db, "poi_items", "poi_id", poi_id, body, "title", "description", "status", "priority", "notes", "last_touched_at");
+			audit.RecordAccount(ctx.AccountId(), ctx.Username(db), ctx.Role(), "poi.patch", "poi", poi_id, $"更新兴趣点：{updated.Optional("title")}", patch);
+			return updated;
 		});
-		admin.MapDelete("/initiative/poi/{poi_id}", (string poi_id, Database db) => {
+		admin.MapDelete("/initiative/poi/{poi_id}", (HttpContext ctx, string poi_id, Database db, AuditService audit) => {
 			using SqlSession session = db.Open();
-			return session.Execute("DELETE FROM poi_items WHERE poi_id=$p0", poi_id) > 0 ? Results.NoContent() : throw DomainError.Missing();
+			JsonObject? removed = session.One("DELETE FROM poi_items WHERE poi_id=$p0 RETURNING title", poi_id);
+			if (removed is null) {
+				throw DomainError.Missing();
+			}
+			audit.RecordAccount(ctx.AccountId(), ctx.Username(db), ctx.Role(), "poi.delete", "poi", poi_id, $"删除兴趣点：{removed.Optional("title")}");
+			return Results.NoContent();
 		});
 		admin.MapGet("/initiative/events", (Database db, int? limit) => {
 			using SqlSession session = db.Open();
 			return new { Items = session.Rows("SELECT * FROM initiative_events ORDER BY triggered_at DESC LIMIT $p0", limit ?? 50) };
 		});
-		owner.MapPost("/initiative/trigger-now", (IEngineControl engine, CancellationToken token) => engine.TriggerAsync(token));
+		owner.MapPost("/initiative/trigger-now", async (HttpContext ctx, Database db, IEngineControl engine, AuditService audit, CancellationToken token) => {
+			InitiativeResult result = await engine.TriggerAsync(token);
+			audit.RecordAccount(ctx.AccountId(), ctx.Username(db), ctx.Role(), "initiative.trigger", "initiative", result.EventId, "手动触发一次自主思考", new JsonObject { ["event_id"] = result.EventId, ["trace_id"] = result.TraceId });
+			return result;
+		});
 		admin.MapGet("/reminders", (Database db, string? status) => {
 			using SqlSession session = db.Open();
 			return new { Items = session.Rows("SELECT * FROM reminders WHERE $p0 IS NULL OR status=$p0 ORDER BY due_at", status) };
 		});
-		admin.MapDelete("/reminders/{reminder_id}", (string reminder_id, Database db) => {
+		admin.MapDelete("/reminders/{reminder_id}", (HttpContext ctx, string reminder_id, Database db, AuditService audit) => {
 			using SqlSession session = db.Open();
-			return session.Execute("UPDATE reminders SET status='cancelled' WHERE reminder_id=$p0 AND status='pending'", reminder_id) > 0 ? Results.NoContent() : throw DomainError.Missing();
+			JsonObject? cancelled = session.One("UPDATE reminders SET status='cancelled' WHERE reminder_id=$p0 AND status='pending' RETURNING topic", reminder_id);
+			if (cancelled is null) {
+				throw DomainError.Missing();
+			}
+			audit.RecordAccount(ctx.AccountId(), ctx.Username(db), ctx.Role(), "reminder.cancel", "reminder", reminder_id, $"取消提醒：{cancelled.Optional("topic")}");
+			return Results.NoContent();
 		});
+		admin.MapGet("/audit-logs", (AuditService audit, string? actor, string? action, string? target_type, int? limit) => new { Items = audit.Query(actor, action, target_type, limit ?? 80) });
 	}
 
 	private static string ImagePath(MioConfiguration config) {
@@ -110,11 +136,20 @@ internal static class Observatory {
 		return File.Exists(asset) ? asset : Path.GetFullPath(Path.Combine("web", "assets", "mio-full.jpg"));
 	}
 
-	private static JsonObject SavePersona(Database db, JsonObject body, bool rollback) {
-		return db.Write(session => {
+	private static JsonObject SavePersona(HttpContext ctx, Database db, AuditService audit, JsonObject body, bool rollback) {
+		string role = ctx.Role();
+		string account_id = ctx.AccountId();
+		string username = ctx.Username(db);
+		string editor_kind = role is "superadmin" or "root" or "owner" ? role : "owner";
+		JsonObject saved = db.Write(session => {
 			string text = rollback ? session.One("SELECT body FROM persona_versions WHERE version=$p0", body["target_version"])?.Required("body") ?? throw DomainError.Missing() : body.Required("body");
-			return session.One("INSERT INTO persona_versions(body,editor_kind,reason,parent_version,created_at) VALUES($p0,'owner',$p1,(SELECT max(version) FROM persona_versions),$p2) RETURNING *", text, body.Required("reason"), db.Now)!;
+			return session.One("INSERT INTO persona_versions(body,editor_kind,editor_account_id,editor_username,reason,parent_version,created_at) VALUES($p0,$p1,$p2,$p3,$p4,(SELECT max(version) FROM persona_versions),$p5) RETURNING *", text, editor_kind, account_id, username, body.Required("reason"), db.Now)!;
 		});
+		string summary = rollback
+			? $"将人格回滚至第 {body["target_version"]} 版（生成 v{saved["version"]}）：{body.Required("reason")}"
+			: $"修订人格生成 v{saved["version"]}：{body.Required("reason")}";
+		audit.RecordAccount(account_id, username, role, rollback ? "persona.rollback" : "persona.update", "persona", saved["version"]?.ToString(), summary, new JsonObject { ["version"] = saved["version"]?.DeepClone(), ["target_version"] = body["target_version"]?.DeepClone(), ["reason"] = body.Required("reason") });
+		return saved;
 	}
 
 	private static JsonObject Episode(JsonObject row, TimeProvider clock, JsonNode config) {

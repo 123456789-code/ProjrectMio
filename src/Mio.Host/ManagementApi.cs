@@ -10,31 +10,51 @@ internal static class ManagementApi {
 			using SqlSession session = db.Open();
 			return new { Accounts = session.Rows("SELECT account_id,username,role,person_id,session_epoch,disabled,created_at,updated_at FROM accounts"), Persons = session.Rows("SELECT * FROM persons"), Bindings = session.Rows("SELECT * FROM channel_bindings"), Groups = session.Rows("SELECT * FROM conversations WHERE kind='group'") };
 		});
-		root.MapPost("/admin/accounts", (JsonObject body, IdentityRepository identities) => Results.Json(identities.Create(body), statusCode: 201));
-		root.MapPatch("/admin/accounts/{account_id}", (string account_id, JsonObject body, IdentityRepository identities) => identities.PatchAccount(account_id, body));
-		root.MapPatch("/admin/persons/{person_id}", (string person_id, JsonObject body, Database db) => {
+		root.MapPost("/admin/accounts", (HttpContext ctx, JsonObject body, Database db, IdentityRepository identities, AuditService audit) => {
+			JsonObject created = identities.Create(body);
+			audit.RecordAccount(ctx.AccountId(), ctx.Username(db), ctx.Role(), "admin.account.create", "account", created.Optional("account_id"), $"创建账号：{created.Optional("username")} ({created.Optional("role")})", body);
+			return Results.Json(created, statusCode: 201);
+		});
+		root.MapPatch("/admin/accounts/{account_id}", (HttpContext ctx, string account_id, JsonObject body, Database db, IdentityRepository identities, AuditService audit) => {
+			JsonObject updated = identities.PatchAccount(account_id, body);
+			audit.RecordAccount(ctx.AccountId(), ctx.Username(db), ctx.Role(), "admin.account.patch", "account", account_id, $"更新账号：{updated.Optional("username")} ({updated.Optional("role")})", body);
+			return updated;
+		});
+		root.MapPatch("/admin/persons/{person_id}", (HttpContext ctx, string person_id, JsonObject body, Database db, AuditService audit) => {
 			if (body["sync_proactive_channels"] is JsonNode sync && (sync is not JsonArray array || array.Any(item => item?.GetValueKind() != System.Text.Json.JsonValueKind.String))) {
 				throw DomainError.Invalid("同步通道必须为字符串数组");
 			}
 			if (body.Number("daily_quota_override") < -1) {
 				throw DomainError.Invalid("额度必须至少为 -1");
 			}
-			return Patch(db, "persons", "person_id", person_id, body, "display_name", "preferred_name", "notes", "preferred_channel", "sync_proactive_channels_json", "daily_quota_override", "use_shared_pool");
+			JsonObject updated = Patch(db, "persons", "person_id", person_id, body, "display_name", "preferred_name", "notes", "preferred_channel", "sync_proactive_channels_json", "daily_quota_override", "use_shared_pool");
+			audit.RecordAccount(ctx.AccountId(), ctx.Username(db), ctx.Role(), "admin.person.patch", "person", person_id, $"更新人物配置：{updated.Optional("display_name")}", body);
+			return updated;
 		});
-		root.MapPost("/admin/bindings", (JsonObject body, IdentityRepository identities) => Results.Json(identities.Bind(body), statusCode: 201));
-		root.MapDelete("/admin/bindings/{binding_id}", (string binding_id, IdentityRepository identities) => {
+		root.MapPost("/admin/bindings", (HttpContext ctx, JsonObject body, Database db, IdentityRepository identities, AuditService audit) => {
+			JsonObject bound = identities.Bind(body);
+			audit.RecordAccount(ctx.AccountId(), ctx.Username(db), ctx.Role(), "admin.binding.create", "binding", bound.Optional("binding_id"), $"新增通道绑定：{bound.Optional("channel_type")}:{bound.Optional("external_user_id")}", body);
+			return Results.Json(bound, statusCode: 201);
+		});
+		root.MapDelete("/admin/bindings/{binding_id}", (HttpContext ctx, string binding_id, Database db, IdentityRepository identities, AuditService audit) => {
 			identities.Revoke(binding_id);
+			audit.RecordAccount(ctx.AccountId(), ctx.Username(db), ctx.Role(), "admin.binding.revoke", "binding", binding_id, $"软撤销通道绑定：{binding_id}");
 			return Results.NoContent();
 		});
-		root.MapPost("/admin/groups", (JsonObject body, Database db) => {
+		root.MapPost("/admin/groups", (HttpContext ctx, JsonObject body, Database db, AuditService audit) => {
 			string channel = body.Required("channel_type");
 			string external = body.Required("external_conversation_id");
 			string suffix = "group:" + channel + ":" + external;
 			using SqlSession session = db.Open();
 			JsonObject row = session.One("INSERT INTO conversations(conversation_id,kind,isolation_scope_id,title,channel_type,external_conversation_id,group_manager_person_id,quota_policy_json,created_at,updated_at) VALUES($p0,'group',$p1,$p2,$p3,$p4,$p5,$p6,$p7,$p7) RETURNING *", "conv:" + suffix, "scope:" + suffix, body.Required("title"), channel, external, body["group_manager_person_id"], body["quota_policy"]?.ToJsonString(), db.Now)!;
+			audit.RecordAccount(ctx.AccountId(), ctx.Username(db), ctx.Role(), "admin.group.create", "group", row.Optional("conversation_id"), $"登记群聊：{row.Optional("title")}", body);
 			return Results.Json(row, statusCode: 201);
 		});
-		root.MapPatch("/admin/groups/{conversation_id}", (string conversation_id, JsonObject body, Database db) => Patch(db, "conversations", "conversation_id", conversation_id, body, "title", "group_manager_person_id", "quota_policy_json"));
+		root.MapPatch("/admin/groups/{conversation_id}", (HttpContext ctx, string conversation_id, JsonObject body, Database db, AuditService audit) => {
+			JsonObject updated = Patch(db, "conversations", "conversation_id", conversation_id, body, "title", "group_manager_person_id", "quota_policy_json");
+			audit.RecordAccount(ctx.AccountId(), ctx.Username(db), ctx.Role(), "admin.group.patch", "group", conversation_id, $"更新群聊配置：{updated.Optional("title")}", body);
+			return updated;
+		});
 	}
 
 	// The caller supplies all identifiers. Only values originate in HTTP requests.

@@ -46,6 +46,7 @@ public partial class Program {
 		builder.Services.AddSingleton(services => new Database(services.GetRequiredService<MioConfiguration>().StateDirectory, services.GetRequiredService<TimeProvider>()));
 		builder.Services.AddSingleton(services => TimeZoneInfo.FindSystemTimeZoneById(services.GetRequiredService<MioConfiguration>().TimeZone));
 		builder.Services.AddSingleton<IdentityRepository>();
+		builder.Services.AddSingleton<AuditService>();
 		builder.Services.AddSingleton<ChatRepository>();
 		builder.Services.AddSingleton<RuntimeConfig>();
 		builder.Services.AddSingleton<ApprovalService>();
@@ -243,6 +244,18 @@ internal static class Access {
 
 	public static string AccountId(this HttpContext context) {
 		return context.User.FindFirstValue(ClaimTypes.NameIdentifier)!;
+	}
+
+	public static string Username(this HttpContext context, Database? db = null) {
+		string? name = context.User.FindFirstValue(ClaimTypes.Name);
+		if (!string.IsNullOrEmpty(name)) {
+			return name;
+		}
+		if (db is not null) {
+			using SqlSession session = db.Open();
+			return session.One("SELECT username FROM accounts WHERE account_id=$p0", context.AccountId())?.Optional("username") ?? context.Role();
+		}
+		return context.Role();
 	}
 
 	public static string? PersonId(this HttpContext context) {

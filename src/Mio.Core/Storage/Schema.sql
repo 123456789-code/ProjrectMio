@@ -16,7 +16,7 @@ CREATE TABLE IF NOT EXISTS accounts (
 	username TEXT NOT NULL UNIQUE,
 	password_hash BLOB NOT NULL,
 	password_salt BLOB NOT NULL,
-	role TEXT NOT NULL CHECK (role IN ('root','owner','trusted','guest')),
+	role TEXT NOT NULL CHECK (role IN ('superadmin','root','owner','trusted','guest')),
 	person_id TEXT REFERENCES persons(person_id) CHECK ((role='root')=(person_id IS NULL)),
 	session_epoch INTEGER NOT NULL DEFAULT 1,
 	disabled INTEGER NOT NULL DEFAULT 0,
@@ -108,7 +108,9 @@ CREATE TABLE IF NOT EXISTS attachments (
 CREATE TABLE IF NOT EXISTS persona_versions (
 	version INTEGER PRIMARY KEY AUTOINCREMENT,
 	body TEXT NOT NULL,
-	editor_kind TEXT NOT NULL CHECK (editor_kind IN ('owner','mio','migration')),
+	editor_kind TEXT NOT NULL CHECK (editor_kind IN ('superadmin','root','owner','mio','migration')),
+	editor_account_id TEXT REFERENCES accounts(account_id),
+	editor_username TEXT,
 	reason TEXT NOT NULL,
 	parent_version INTEGER,
 	created_at TEXT NOT NULL
@@ -258,6 +260,23 @@ CREATE TABLE IF NOT EXISTS kv_config (
 	updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS audit_logs (
+	audit_id TEXT PRIMARY KEY NOT NULL,
+	actor_kind TEXT NOT NULL CHECK (actor_kind IN ('account','mio','system')),
+	actor_account_id TEXT REFERENCES accounts(account_id),
+	actor_username TEXT NOT NULL,
+	actor_role TEXT NOT NULL,
+	action TEXT NOT NULL,
+	target_type TEXT NOT NULL,
+	target_id TEXT,
+	summary TEXT NOT NULL,
+	detail_json TEXT NOT NULL DEFAULT '{}',
+	created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS audit_timeline ON audit_logs(created_at DESC);
+CREATE INDEX IF NOT EXISTS audit_by_actor ON audit_logs(actor_username,created_at DESC);
+
 CREATE UNIQUE INDEX IF NOT EXISTS active_binding ON channel_bindings(channel_type,channel_instance_id,external_user_id) WHERE active=1;
 CREATE UNIQUE INDEX IF NOT EXISTS client_message ON messages(conversation_id,client_msg_id) WHERE client_msg_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS platform_event ON messages(source_channel,platform_event_id) WHERE platform_event_id IS NOT NULL;
@@ -274,4 +293,4 @@ CREATE TRIGGER IF NOT EXISTS message_update AFTER UPDATE OF content_text,sender_
 	INSERT INTO messages_fts(messages_fts,rowid,content_text,sender_display_name) VALUES('delete',old.rowid,old.content_text,old.sender_display_name);
 	INSERT INTO messages_fts(rowid,content_text,sender_display_name) VALUES(new.rowid,new.content_text,new.sender_display_name);
 END;
-PRAGMA user_version=1;
+PRAGMA user_version=2;

@@ -16,43 +16,66 @@ internal static class ControlApi {
 		admin.MapGet("/approvals", (Database db, ApprovalService approvals, string? status, int? limit) => {
 			approvals.Expire();
 			using SqlSession session = db.Open();
-			return new { Items = session.Rows("SELECT * FROM approvals WHERE ($p0 IS NULL OR status=$p0) ORDER BY created_at DESC LIMIT $p1", status, limit ?? 50), ActiveAutoWindow = approvals.Active() };
+			return new { Items = session.Rows("SELECT a.*,acc.username AS resolved_by_username FROM approvals a LEFT JOIN accounts acc ON acc.account_id=a.resolved_by_account_id WHERE ($p0 IS NULL OR a.status=$p0) ORDER BY a.created_at DESC LIMIT $p1", status, limit ?? 50), ActiveAutoWindow = approvals.Active() };
 		});
-		admin.MapPost("/approvals/{approval_id}/resolve", (HttpContext ctx, string approval_id, JsonObject body, ApprovalService approvals) => approvals.Resolve(ctx.AccountId(), approval_id, body.Required("decision")));
+		admin.MapPost("/approvals/{approval_id}/resolve", (HttpContext ctx, string approval_id, JsonObject body, Database db, ApprovalService approvals, AuditService audit) => {
+			string decision = body.Required("decision");
+			JsonObject resolved = approvals.Resolve(ctx.AccountId(), approval_id, decision);
+			audit.RecordAccount(ctx.AccountId(), ctx.Username(db), ctx.Role(), "approval.resolve", "approval", approval_id, $"{(decision == "approve" ? "批准" : "拒绝")}工具审批：{resolved.Optional("tool_name")}", new JsonObject { ["decision"] = decision, ["tool_name"] = resolved.Optional("tool_name") });
+			return resolved;
+		});
 		admin.MapGet("/approvals/auto-window", (Database db, ApprovalService approvals) => {
 			using SqlSession session = db.Open();
-			return new { ActiveWindow = approvals.Active(), History = session.Rows("SELECT * FROM auto_approval_windows ORDER BY starts_at DESC,rowid DESC") };
+			return new { ActiveWindow = approvals.Active(), History = session.Rows("SELECT w.*,acc.username AS created_by_username FROM auto_approval_windows w LEFT JOIN accounts acc ON acc.account_id=w.created_by_account_id ORDER BY w.starts_at DESC,w.rowid DESC") };
 		});
-		admin.MapPost("/approvals/auto-window", (HttpContext ctx, JsonObject body, ApprovalService approvals) => Results.Json(approvals.OpenWindow(ctx.AccountId(), body.Number("duration_minutes") ?? 0, body.Required("scope"), body.Required("reason")), statusCode: 201));
-		admin.MapDelete("/approvals/auto-window", (HttpContext ctx, ApprovalService approvals) => {
+		admin.MapPost("/approvals/auto-window", (HttpContext ctx, JsonObject body, Database db, ApprovalService approvals, AuditService audit) => {
+			JsonObject created = approvals.OpenWindow(ctx.AccountId(), body.Number("duration_minutes") ?? 0, body.Required("scope"), body.Required("reason"));
+			audit.RecordAccount(ctx.AccountId(), ctx.Username(db), ctx.Role(), "auto_window.open", "auto_window", created.Optional("window_id"), $"开启限时自动批准窗口（{body.Required("scope")}，{body.Number("duration_minutes")} 分钟）：{body.Required("reason")}", body);
+			return Results.Json(created, statusCode: 201);
+		});
+		admin.MapDelete("/approvals/auto-window", (HttpContext ctx, Database db, ApprovalService approvals, AuditService audit) => {
 			approvals.Revoke(ctx.AccountId());
+			audit.RecordAccount(ctx.AccountId(), ctx.Username(db), ctx.Role(), "auto_window.revoke", "auto_window", null, "急停撤销当前限时自动批准窗口");
 			return Results.NoContent();
 		});
 		admin.MapGet("/config", (RuntimeConfig config) => config.Read());
-		admin.MapPatch("/config", (RuntimeConfig config, JsonObject patch) => config.Patch(patch));
+		admin.MapPatch("/config", (HttpContext ctx, Database db, RuntimeConfig config, AuditService audit, JsonObject patch) => {
+			JsonObject updated = config.Patch(patch);
+			audit.RecordAccount(ctx.AccountId(), ctx.Username(db), ctx.Role(), "config.patch", "config", "runtime", "热更新运行配置参数", patch);
+			return updated;
+		});
 		admin.MapGet("/channels", (PluginHost plugins) => new { Items = plugins.Statuses() });
-		admin.MapPost("/channels/{channel_id}/toggle", async (string channel_id, JsonObject body, PluginHost plugins, SocketHub hub, CancellationToken token) => {
-			await plugins.SetAsync(channel_id, body.Flag("enabled") ?? throw DomainError.Invalid("缺少 enabled"), token);
+		admin.MapPost("/channels/{channel_id}/toggle", async (HttpContext ctx, string channel_id, JsonObject body, Database db, PluginHost plugins, SocketHub hub, AuditService audit, CancellationToken token) => {
+			bool enabled = body.Flag("enabled") ?? throw DomainError.Invalid("缺少 enabled");
+			await plugins.SetAsync(channel_id, enabled, token);
+			audit.RecordAccount(ctx.AccountId(), ctx.Username(db), ctx.Role(), "channel.toggle", "channel", channel_id, $"{(enabled ? "启用" : "停用")}通道插件：{channel_id}", body);
 			return ChannelUpdate(channel_id, plugins, hub);
 		});
-		admin.MapPost("/channels/{channel_id}/reconnect", async (string channel_id, PluginHost plugins, SocketHub hub) => {
+		admin.MapPost("/channels/{channel_id}/reconnect", async (HttpContext ctx, string channel_id, Database db, PluginHost plugins, SocketHub hub, AuditService audit) => {
 			IChannelPlugin plugin = plugins.Get(channel_id);
 			if (!plugins.IsEnabled(channel_id)) {
 				throw DomainError.Conflict("通道已禁用");
 			}
 			await plugin.ReconnectAsync();
+			audit.RecordAccount(ctx.AccountId(), ctx.Username(db), ctx.Role(), "channel.reconnect", "channel", channel_id, $"手动重连通道插件：{channel_id}");
 			return ChannelUpdate(channel_id, plugins, hub);
 		});
 		admin.MapGet("/deliveries", (Database db, string? status, int? limit) => {
 			using SqlSession session = db.Open();
 			return new { Items = session.Rows("SELECT * FROM deliveries WHERE ($p0 IS NULL OR status=$p0) ORDER BY updated_at DESC LIMIT $p1", status, limit ?? 50) };
 		});
-		admin.MapPost("/deliveries/{delivery_id}/retry", RetryAsync);
-		admin.MapPost("/control/restart-kernel", async (IEngineControl engine, CancellationToken token) => {
+		admin.MapPost("/deliveries/{delivery_id}/retry", async (HttpContext ctx, string delivery_id, Database db, PluginHost plugins, SocketHub hub, AuditService audit, CancellationToken token) => {
+			JsonObject row = await RetryAsync(delivery_id, db, plugins, hub, token);
+			audit.RecordAccount(ctx.AccountId(), ctx.Username(db), ctx.Role(), "delivery.retry", "delivery", delivery_id, $"手动重试投递：{delivery_id} → {row.Optional("status")}");
+			return row;
+		});
+		admin.MapPost("/control/restart-kernel", async (HttpContext ctx, Database db, IEngineControl engine, AuditService audit, CancellationToken token) => {
 			await engine.RestartAsync(token);
+			audit.RecordAccount(ctx.AccountId(), ctx.Username(db), ctx.Role(), "control.restart_kernel", "control", "kernel", "重启模型内核会话");
 			return Results.NoContent();
 		});
-		admin.MapPost("/control/restart-host", (HttpContext ctx, IHostApplicationLifetime lifetime, HostControl control) => {
+		admin.MapPost("/control/restart-host", (HttpContext ctx, Database db, IHostApplicationLifetime lifetime, HostControl control, AuditService audit) => {
+			audit.RecordAccount(ctx.AccountId(), ctx.Username(db), ctx.Role(), "control.restart_host", "control", "host", "触发宿主优雅重启（退出码 75）");
 			ctx.Response.OnCompleted(() => {
 				control.ExitCode = 75;
 				lifetime.StopApplication();

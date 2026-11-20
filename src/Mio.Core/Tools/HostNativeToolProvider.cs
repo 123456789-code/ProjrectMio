@@ -80,9 +80,10 @@ public sealed class HostNativeToolProvider(Database db, RuntimeConfig config, Co
 			if (action is "disable" or "supersede") {
 				await turn.Engine.RotateScopeAsync(turn.Scope, cancellation_token);
 			}
+			new AuditService(db).RecordMio("memory.fact." + action, "fact", fact.Optional("fact_id"), $"澪更新精确事实：{fact.Optional("subject")}", new JsonObject { ["action"] = action, ["scope"] = turn.Scope, ["subject"] = fact.Optional("subject") });
 			return fact;
 		case "persona_update":
-			return db.Write(writer => {
+			JsonObject persona = db.Write(writer => {
 				JsonObject? previous = writer.One("SELECT * FROM persona_versions ORDER BY version DESC LIMIT 1");
 				string body = arguments.Required("body");
 				if (arguments.Required("mode") == "patch") {
@@ -96,8 +97,10 @@ public sealed class HostNativeToolProvider(Database db, RuntimeConfig config, Co
 				else if (arguments.Required("mode") != "replace") {
 					throw DomainError.Invalid("未知人格编辑模式");
 				}
-				return writer.One("INSERT INTO persona_versions(body,editor_kind,reason,parent_version,created_at) VALUES($p0,'mio',$p1,$p2,$p3) RETURNING *", body, arguments.Required("reason"), previous?["version"], db.Now);
+				return writer.One("INSERT INTO persona_versions(body,editor_kind,editor_username,reason,parent_version,created_at) VALUES($p0,'mio','御坂澪',$p1,$p2,$p3) RETURNING *", body, arguments.Required("reason"), previous?["version"], db.Now)!;
 			});
+			new AuditService(db).RecordMio("persona.update", "persona", persona["version"]?.ToString(), $"澪自主修订人格至 v{persona["version"]}：{arguments.Required("reason")}", new JsonObject { ["mode"] = arguments.Required("mode"), ["version"] = persona["version"]?.DeepClone(), ["reason"] = arguments.Required("reason") });
+			return persona;
 		case "thought_note":
 			string note = arguments.Optional("body") ?? "";
 			return db.Write(writer => {
@@ -105,17 +108,27 @@ public sealed class HostNativeToolProvider(Database db, RuntimeConfig config, Co
 				return note.Length == 0 ? null : writer.One("INSERT INTO thought_notes(note_id,isolation_scope_id,body,updated_at) VALUES($p0,$p1,$p2,$p3) RETURNING *", Database.Id(), turn.Scope, note, db.Now);
 			});
 		case "poi_manage":
-			return Poi(session, arguments);
+			JsonNode? poi_result = Poi(session, arguments);
+			if (action is "upsert" or "status" or "delete") {
+				new AuditService(db).RecordMio("poi." + action, "poi", poi_result?["poi_id"]?.ToString() ?? arguments.Optional("poi_id"), $"澪维护兴趣点 ({action})：{poi_result?["title"] ?? arguments.Optional("title")}", arguments);
+			}
+			return poi_result;
 		case "schedule_wake":
-			return action switch {
+			JsonNode? wake = action switch {
 				"list" => new JsonArray([.. session.Rows("SELECT * FROM reminders WHERE target_conversation_id=$p0 ORDER BY due_at", turn.ConversationId)]),
 				"cancel" => session.One("UPDATE reminders SET status='cancelled' WHERE reminder_id=$p0 AND status='pending' AND target_conversation_id=$p1 RETURNING *", arguments.Required("reminder_id"), turn.ConversationId) ?? throw DomainError.Missing(),
 				"create" => session.One("INSERT INTO reminders(reminder_id,purpose,target_person_id,target_conversation_id,topic,due_at,status,created_at) VALUES($p0,$p1,$p2,$p3,$p4,$p5,'pending',$p6) RETURNING *", Database.Id(), arguments.Optional("purpose") ?? "reminder", arguments.Optional("target_person_id"), turn.ConversationId, arguments.Required("topic"), Time(arguments.Required("at")), db.Now),
 				_ => throw DomainError.Invalid("未知提醒操作")
 			};
+			if (action is "create" or "cancel") {
+				new AuditService(db).RecordMio("reminder." + action, "reminder", wake?["reminder_id"]?.ToString(), $"澪{action}提醒：{wake?["topic"] ?? arguments.Optional("topic")}", arguments);
+			}
+			return wake;
 		case "quiet_until":
 			string at = arguments.Required("at");
-			return config.Patch(new JsonObject { ["initiative"] = new JsonObject { ["quiet_until"] = at == "clear" ? null : Time(at) } })["initiative"]!["quiet_until"]?.DeepClone();
+			JsonNode? quiet = config.Patch(new JsonObject { ["initiative"] = new JsonObject { ["quiet_until"] = at == "clear" ? null : Time(at) } })["initiative"]!["quiet_until"]?.DeepClone();
+			new AuditService(db).RecordMio("config.quiet_until", "config", "initiative.quiet_until", $"澪设置静音时间：{at}", new JsonObject { ["at"] = at, ["resolved"] = quiet?.DeepClone() });
+			return quiet;
 		case "runtime_status":
 			return JsonSerializer.SerializeToNode(new { Host = Environment.MachineName, Engine = new { turn.Engine.Name, turn.Engine.Ready, turn.Engine.ActiveScopeCount }, Channels = turn.Plugins.Statuses(), Tools = turn.Plugins.Tools().Select(tool => tool.Name), Queues = session.One("SELECT (SELECT count(*) FROM messages WHERE status='queued') AS messages,(SELECT count(*) FROM deliveries WHERE status='queued') AS deliveries,(SELECT count(*) FROM approvals WHERE status='pending') AS approvals,(SELECT count(*) FROM reminders WHERE status='pending') AS reminders") }, Database.Json);
 		case "persona_reference_image":

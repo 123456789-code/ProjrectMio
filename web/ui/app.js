@@ -263,10 +263,12 @@
     composing: false,
     obsMemoryIncludeDisabled: false,
     obsMemoryQuery: '',
-    obsMemoryScope: 'scope:owner'
+    obsMemoryScope: 'scope:owner',
+    obsAuditActor: ''
   };
 
   const ROLE_LABEL = {
+    superadmin: 'SuperAdmin · 全权协作者',
     root: '系统 Root',
     owner: 'Owner · 管理员',
     trusted: 'Trusted · 信任伙伴',
@@ -304,11 +306,20 @@
   };
 
   function isAdmin() {
-    return S.me?.role === 'owner' || S.me?.role === 'root';
+    return S.me?.role === 'superadmin' || S.me?.role === 'owner' || S.me?.role === 'root';
+  }
+
+  function canEditPersona() {
+    return S.me?.role === 'superadmin' || S.me?.role === 'owner';
+  }
+
+  function canManageAdmin() {
+    return S.me?.role === 'superadmin' || S.me?.role === 'root';
   }
 
   function allowedViews() {
     const role = S.me?.role;
+    if (role === 'superadmin') return ['chat', 'observatory', 'approvals', 'system', 'admin'];
     if (role === 'owner') return ['chat', 'observatory', 'approvals', 'system'];
     if (role === 'root') return ['observatory', 'approvals', 'system', 'admin'];
     if (role === 'trusted') return ['chat', 'system'];
@@ -1064,6 +1075,7 @@
     else if (S.obsTab === 'memory') await loadObsMemory();
     else if (S.obsTab === 'persona') await loadObsPersona();
     else if (S.obsTab === 'initiative') await loadObsInitiative();
+    else if (S.obsTab === 'audit') await loadObsAudit();
   }
 
   async function loadObsTraces() {
@@ -1464,11 +1476,12 @@
         api('/api/persona/versions')
       ]);
       const versions = verRes?.items || [];
-      const isOwner = S.me?.role === 'owner';
+      const editable = canEditPersona();
 
-      const bodyTa = h('textarea', { rows: 14, readOnly: !isOwner });
+      const bodyTa = h('textarea', { rows: 14, readOnly: !editable });
       bodyTa.value = cur?.body || '';
       const reasonInp = h('input', { placeholder: '记录这次人格修订的原因（必填）' });
+      const curEditor = cur?.editor_username ? `${cur.editor_username} (${cur.editor_kind || '—'})` : (cur?.editor_kind || '—');
 
       const curCard = h('article', { class: 'card' },
         h('div', { class: 'card-head' },
@@ -1479,15 +1492,15 @@
               class: 'btn ghost sm',
               onclick: () => openLightbox(cur.reference_image_url || '/api/persona/reference-image')
             }, '查看角色设定原图') : null,
-            h('span', { class: 'tag' }, `修订者：${cur?.editor_kind || '—'}`),
+            h('span', { class: 'tag' }, `修订者：${curEditor}`),
             h('span', { class: 'tag mute' }, fmtDateTime(cur?.updated_at))
           )
         ),
         cur?.reason ? h('p', { class: 'note', style: 'margin-bottom:10px' }, `最近修订说明：${cur.reason}`) : null,
         h('div', { class: 'form' },
           h('label', { class: 'field' }, h('span', null, '人格正文（支持澪自主大幅修订并永久留痕）'), bodyTa),
-          isOwner ? h('label', { class: 'field' }, h('span', null, '修订说明'), reasonInp) : null,
-          isOwner ? h('div', { class: 'form-actions' },
+          editable ? h('label', { class: 'field' }, h('span', null, '修订说明'), reasonInp) : null,
+          editable ? h('div', { class: 'form-actions' },
             h('button', {
               type: 'button',
               class: 'btn primary',
@@ -1512,9 +1525,10 @@
         for (let idx = 0; idx < versions.length; idx++) {
           const v = versions[idx];
           const parent = v.parent_version ? verMap.get(v.parent_version) : versions[idx + 1];
+          const vEditor = v.editor_username ? `${v.editor_username} (${v.editor_kind || '—'})` : (v.editor_kind || '—');
           verList.append(h('div', { class: 'row' },
             h('div', { class: 'row-main' },
-              h('b', null, `v${v.version} · ${v.editor_kind || '—'} `,
+              h('b', null, `v${v.version} · ${vEditor} `,
                 v.version === cur?.current_version ? h('span', { class: 'tag ok' }, '当前') : null
               ),
               h('small', null, `${fmtDateTime(v.created_at)} · ${v.reason || '无说明'} · ${String(v.body || '').length} 字`)
@@ -1526,12 +1540,12 @@
                 onclick: () => openDetail(
                   parent ? `人格 Diff：v${parent.version} → v${v.version}` : `人格全文 · v${v.version}`,
                   h('div', { class: 'form' },
-                    h('p', { class: 'note' }, `修订者：${v.editor_kind || '—'} · 说明：${v.reason || '无'} · ${fmtDateTime(v.created_at)}`),
+                    h('p', { class: 'note' }, `修订者：${vEditor} · 说明：${v.reason || '无'} · ${fmtDateTime(v.created_at)}`),
                     parent ? renderDiffBox(parent.body, v.body) : h('pre', { class: 'json-pre' }, v.body || '')
                   )
                 )
               }, parent ? '查看 Diff' : '查看全文'),
-              (isOwner && v.version !== cur?.current_version) ? h('button', {
+              (editable && v.version !== cur?.current_version) ? h('button', {
                 type: 'button',
                 class: 'btn sm',
                 onclick: async e => {
@@ -1647,7 +1661,7 @@
       const poiCard = h('article', { class: 'card' },
         h('div', { class: 'card-head' },
           h('h2', { class: 'pill' }, icon('i-spark'), `POI 兴趣点（${pois.length}）`),
-          S.me?.role === 'owner' ? h('button', {
+          canEditPersona() ? h('button', {
             type: 'button',
             class: 'btn primary sm',
             onclick: e => busy(e.currentTarget, async () => {
@@ -1721,6 +1735,84 @@
       body.replaceChildren(poiCard, remCard, evCard);
     } catch (err) {
       body.replaceChildren(h('p', { class: 'form-error' }, err.message || '加载自主活动失败'));
+    }
+  }
+
+  // ---------- 全系统操作审计留痕 ----------
+  async function loadObsAudit() {
+    const body = $('#obsBody');
+    body.replaceChildren(h('p', { class: 'empty-mini' }, '正在加载全系统操作审计记录…'));
+    try {
+      const qs = new URLSearchParams({ limit: '100' });
+      if (S.obsAuditActor) qs.set('actor', S.obsAuditActor);
+      const res = await api('/api/audit-logs?' + qs.toString());
+      const items = res?.items || [];
+
+      const actorInp = h('input', {
+        value: S.obsAuditActor,
+        placeholder: '按操作账号筛选（例如 Wang125510 / Gemini / 御坂澪）',
+        onkeydown: e => { if (e.key === 'Enter') { S.obsAuditActor = actorInp.value.trim(); loadObsAudit(); } }
+      });
+
+      const quickActors = ['', 'Wang125510', 'Gemini', '御坂澪', 'root'];
+      const toolbar = h('article', { class: 'card' },
+        h('div', { class: 'card-head' },
+          h('h2', { class: 'pill' }, icon('i-shield'), `操作留痕审计（${items.length} 条）`),
+          h('button', { type: 'button', class: 'btn ghost sm', onclick: loadObsAudit }, icon('i-refresh'), '刷新')
+        ),
+        h('div', { class: 'chips', style: 'margin-bottom:10px' }, quickActors.map(a =>
+          h('button', {
+            type: 'button',
+            class: `chip${S.obsAuditActor === a ? '' : ' mute'}`,
+            style: 'cursor:pointer',
+            onclick: () => { S.obsAuditActor = a; loadObsAudit(); }
+          }, a || '全部操作者')
+        )),
+        h('div', { class: 'grid-2' },
+          h('label', { class: 'field' }, h('span', null, '自定义账号名筛选'), actorInp),
+          h('div', { class: 'form-actions', style: 'align-items:flex-end' },
+            h('button', {
+              type: 'button',
+              class: 'btn ghost sm',
+              onclick: () => { S.obsAuditActor = actorInp.value.trim(); loadObsAudit(); }
+            }, '筛选')
+          )
+        )
+      );
+
+      const list = h('div', { class: 'list' });
+      if (!items.length) {
+        list.append(h('p', { class: 'empty-mini' }, '当前条件下暂无操作审计记录。'));
+      } else {
+        for (const row of items) {
+          const roleCls = row.actor_role === 'superadmin' ? 'ok' : row.actor_role === 'mio' ? 'warn' : '';
+          list.append(h('div', { class: 'row' },
+            h('div', { class: 'row-main' },
+              h('b', null, row.summary || row.action),
+              h('small', null, `${fmtDateTime(row.created_at)} · 动作 ${row.action}${row.target_id ? ' · 目标 ' + row.target_id : ''}`)
+            ),
+            h('div', { class: 'row-end' },
+              h('span', { class: `tag ${roleCls}` }, `${row.actor_username} (${row.actor_role})`),
+              h('button', {
+                type: 'button',
+                class: 'btn ghost sm',
+                onclick: () => openDetail(`审计明细 · ${row.action}`, h('div', { class: 'form' },
+                  h('p', { class: 'note' }, `操作人：${row.actor_username} (${row.actor_role}) · 时间：${fmtDateTime(row.created_at)}`),
+                  h('p', null, row.summary || ''),
+                  h('pre', { class: 'json-pre' }, JSON.stringify(row.detail ?? {}, null, 2))
+                ))
+              }, '明细')
+            )
+          ));
+        }
+      }
+
+      body.replaceChildren(toolbar, h('article', { class: 'card' },
+        h('h2', { class: 'pill' }, icon('i-clock'), '变更时间线（区分你、Gemini、Root 与御坂澪的全部修改）'),
+        list
+      ));
+    } catch (err) {
+      body.replaceChildren(h('p', { class: 'form-error' }, err.message || '加载审计记录失败'));
     }
   }
 
@@ -1809,7 +1901,7 @@
         list.append(h('div', { class: 'row' },
           h('div', { class: 'row-main' },
             h('b', null, `${a.tool_name} · ${a.scope_summary || '敏感操作'}`),
-            h('small', null, `${a.reason || '未说明理由'} · 创建于 ${fmtDateTime(a.created_at)}${pending ? ` · 截止 ${fmtDateTime(a.expires_at)}` : ''}`)
+            h('small', null, `${a.reason || '未说明理由'} · 创建于 ${fmtDateTime(a.created_at)}${a.resolved_by_username ? ` · 操作人 ${a.resolved_by_username}` : ''}${pending ? ` · 截止 ${fmtDateTime(a.expires_at)}` : ''}`)
           ),
           h('div', { class: 'row-end' },
             h('span', { class: `tag ${stCls}` }, stLabel),
@@ -2098,7 +2190,7 @@
   let nbTypeSeg;
 
   async function loadAdmin() {
-    if (S.me?.role !== 'root') return;
+    if (!canManageAdmin()) return;
     try {
       const data = await api('/api/admin/overview');
       const accounts = data?.accounts || [];

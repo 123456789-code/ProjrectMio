@@ -28,6 +28,71 @@ public sealed class Database {
 		session.Begin();
 		session.Execute(reader.ReadToEnd());
 		session.Commit();
+		MigrateSchema(session);
+	}
+
+	private static void MigrateSchema(SqlSession session) {
+		string accounts_sql = session.One("SELECT sql FROM sqlite_master WHERE type='table' AND name='accounts'")?.Optional("sql") ?? "";
+		string persona_sql = session.One("SELECT sql FROM sqlite_master WHERE type='table' AND name='persona_versions'")?.Optional("sql") ?? "";
+		bool upgrade_accounts = !accounts_sql.Contains("'superadmin'", StringComparison.Ordinal);
+		bool upgrade_persona = !persona_sql.Contains("editor_account_id", StringComparison.Ordinal);
+		if (!upgrade_accounts && !upgrade_persona) {
+			return;
+		}
+		session.Execute("PRAGMA foreign_keys=OFF");
+		try {
+			session.Begin();
+			if (upgrade_accounts) {
+				session.Execute("""
+					CREATE TABLE accounts_v2 (
+						account_id TEXT PRIMARY KEY NOT NULL,
+						username TEXT NOT NULL UNIQUE,
+						password_hash BLOB NOT NULL,
+						password_salt BLOB NOT NULL,
+						role TEXT NOT NULL CHECK (role IN ('superadmin','root','owner','trusted','guest')),
+						person_id TEXT REFERENCES persons(person_id) CHECK ((role='root')=(person_id IS NULL)),
+						session_epoch INTEGER NOT NULL DEFAULT 1,
+						disabled INTEGER NOT NULL DEFAULT 0,
+						created_at TEXT NOT NULL,
+						updated_at TEXT NOT NULL
+					);
+					INSERT INTO accounts_v2 SELECT account_id,username,password_hash,password_salt,role,person_id,session_epoch,disabled,created_at,updated_at FROM accounts;
+					DROP TABLE accounts;
+					ALTER TABLE accounts_v2 RENAME TO accounts;
+					""");
+			}
+			if (upgrade_persona) {
+				JsonObject? owner = session.One("SELECT account_id,username FROM accounts WHERE role='owner' ORDER BY created_at LIMIT 1");
+				session.Execute("""
+					CREATE TABLE persona_versions_v2 (
+						version INTEGER PRIMARY KEY AUTOINCREMENT,
+						body TEXT NOT NULL,
+						editor_kind TEXT NOT NULL CHECK (editor_kind IN ('superadmin','root','owner','mio','migration')),
+						editor_account_id TEXT REFERENCES accounts(account_id),
+						editor_username TEXT,
+						reason TEXT NOT NULL,
+						parent_version INTEGER,
+						created_at TEXT NOT NULL
+					);
+					INSERT INTO persona_versions_v2(version,body,editor_kind,editor_account_id,editor_username,reason,parent_version,created_at)
+					SELECT version,body,editor_kind,
+						CASE WHEN editor_kind='owner' THEN $p0 ELSE NULL END,
+						CASE WHEN editor_kind='owner' THEN $p1 WHEN editor_kind='mio' THEN '御坂澪' ELSE editor_kind END,
+						reason,parent_version,created_at
+					FROM persona_versions;
+					DROP TABLE persona_versions;
+					ALTER TABLE persona_versions_v2 RENAME TO persona_versions;
+					""", owner?.Optional("account_id"), owner?.Optional("username") ?? "owner");
+			}
+			session.Execute("PRAGMA user_version=2");
+			session.Commit();
+		}
+		finally {
+			session.Execute("PRAGMA foreign_keys=ON");
+		}
+		if (session.Rows("PRAGMA foreign_key_check").Count > 0) {
+			throw new InvalidOperationException("数据库结构升级后外键校验失败");
+		}
 	}
 
 	public SqlSession Open() {
@@ -69,6 +134,8 @@ public sealed class SqlSession : IDisposable {
 
 	internal void Commit() {
 		Transaction!.Commit();
+		Transaction.Dispose();
+		Transaction = null;
 	}
 
 	private SqliteCommand Command(string sql, object?[] values) {

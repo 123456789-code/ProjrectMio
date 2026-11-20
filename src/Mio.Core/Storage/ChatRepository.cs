@@ -12,7 +12,7 @@ public sealed class Upload(string name, string mime_type, byte[] data) {
 }
 
 public sealed class ChatRepository(Database db) {
-	private const string VISIBLE = "($p0='owner' OR (kind='private' AND owner_person_id=$p1 AND $p0 IN ('trusted','guest')))";
+	private const string VISIBLE = "($p0 IN ('owner','superadmin') OR (kind='private' AND owner_person_id=$p1 AND $p0 IN ('trusted','guest')))";
 	private const string MESSAGE_FIELDS = "message_id,conversation_id,client_msg_id,sender_kind,sender_person_id,sender_display_name,source_channel,content_text,attachments_json,reply_to_message_id,trace_id,status,created_at";
 
 	public static bool CanRead(SqlSession session, string role, string? person_id, string conversation_id) {
@@ -58,12 +58,12 @@ public sealed class ChatRepository(Database db) {
 		using SqlSession session = db.Open();
 		return session.Rows("""
 			SELECT conversation_id,kind,isolation_scope_id,title,channel_type,
-			(kind='owner_unified' AND $p0='owner' OR kind='private' AND $p0 IN ('trusted','guest') AND owner_person_id=$p1) AS can_send,
+			(kind='owner_unified' AND $p0='owner' OR kind='private' AND $p0 IN ('superadmin','trusted','guest') AND owner_person_id=$p1) AS can_send,
 			$p2 AS mio_state,last_message_at,
 			(SELECT content_text FROM messages m WHERE m.conversation_id=c.conversation_id ORDER BY created_at DESC,rowid DESC LIMIT 1) AS last_message_preview,
 			(SELECT count(*) FROM deliveries d WHERE d.conversation_id=c.conversation_id AND status='queued') AS pending_delivery_count
 			FROM conversations c WHERE
-			""" + VISIBLE + " ORDER BY (kind='owner_unified') DESC,last_message_at DESC", role, person_id, engine_ready ? "idle" : "offline");
+			""" + VISIBLE + " ORDER BY (kind='private' AND owner_person_id=$p1 AND $p0='superadmin') DESC,(kind='owner_unified') DESC,last_message_at DESC", role, person_id, engine_ready ? "idle" : "offline");
 	}
 
 	private static JsonObject AttachmentView(JsonObject row) {
@@ -111,7 +111,7 @@ public sealed class ChatRepository(Database db) {
 		try {
 			return db.Write(session => {
 				JsonObject conv = session.One("SELECT * FROM conversations WHERE conversation_id=$p0", conversation_id) ?? throw DomainError.Missing();
-				bool allowed = role == "owner" ? conv.Required("kind") == "owner_unified" : (role is "guest" or "trusted") && conv.Required("kind") == "private" && conv.Optional("owner_person_id") == person_id;
+				bool allowed = role == "owner" ? conv.Required("kind") == "owner_unified" : (role is "superadmin" or "guest" or "trusted") && conv.Required("kind") == "private" && conv.Optional("owner_person_id") == person_id;
 				if (!allowed) {
 					throw DomainError.Forbidden();
 				}
