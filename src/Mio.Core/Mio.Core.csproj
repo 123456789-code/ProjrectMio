@@ -8,5 +8,6 @@
 	<ItemGroup>
 		<EmbeddedResource Include="Storage/Schema.sql" />
 		<PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.15" />
+		<PackageReference Include="System.Text.Encoding.CodePages" Version="11.0.0" />
 	</ItemGroup>
 </Project>

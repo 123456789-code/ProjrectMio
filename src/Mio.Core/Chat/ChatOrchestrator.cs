@@ -319,8 +319,7 @@ public sealed class ChatOrchestrator(Database db, RuntimeConfig config, QuotaSer
 				tool_gate.Dispose();
 			}
 			else {
-				failure ??= $"工具调用清理超时（>{(int)ToolDrainTimeout.TotalSeconds}s），已强制结束回合";
-				audit.RecordSystem("turn.tool_drain_timeout", "turn_trace", turn.TraceId, failure, new JsonObject { ["conversation_id"] = conversation_id, ["scope"] = turn.Scope });
+				audit.RecordSystem("turn.tool_drain_timeout", "turn_trace", turn.TraceId, $"工具调用清理超时（>{(int)ToolDrainTimeout.TotalSeconds}s），已强制结束回合", new JsonObject { ["conversation_id"] = conversation_id, ["scope"] = turn.Scope, ["stop_reason"] = stop, ["sent_count"] = turn.Sent.Count });
 			}
 			foreach (JsonObject call in acp_calls.Values) {
 				turn.Calls.Add(call);

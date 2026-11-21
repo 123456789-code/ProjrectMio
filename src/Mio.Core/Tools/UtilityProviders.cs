@@ -1,6 +1,7 @@
 ﻿using System.Diagnostics;
 using System.Text;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Mio.Core.Chat;
 using Mio.Core.Domain;
 using Mio.Core.Plugins;
@@ -199,6 +200,12 @@ public sealed class WebToolProvider(HttpClient client) : ToolProvider {
 	private const int HARD_MAX_CHARS = 100_000;
 	private const int MAX_READ_BYTES = 512 * 1024;
 	private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(25);
+	private static readonly Regex MetaCharset = new(@"<meta\b[^>]*\bcharset\s*=\s*[""']?\s*([a-zA-Z0-9_\-]+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+	static WebToolProvider() {
+		Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+	}
+
 	public override string Name => "web_search";
 	public override IReadOnlyList<ToolDefinition> GetTools() {
 		return [Define("web_fetch", "读取网页文本内容（自动限额截断）", "url max_chars?")];
@@ -236,8 +243,9 @@ public sealed class WebToolProvider(HttpClient client) : ToolProvider {
 			}
 			buffer.Write(chunk, 0, read);
 		}
-		Encoding encoding = ResolveEncoding(response.Content.Headers.ContentType?.CharSet);
-		string text = encoding.GetString(buffer.GetBuffer(), 0, (int)buffer.Length);
+		ReadOnlySpan<byte> payload = buffer.GetBuffer().AsSpan(0, (int)buffer.Length);
+		Encoding encoding = ResolveEncoding(response.Content.Headers.ContentType?.CharSet, payload);
+		string text = encoding.GetString(payload);
 		bool truncated_chars = text.Length > max_chars;
 		if (truncated_chars) {
 			text = text[..max_chars];
@@ -262,10 +270,22 @@ public sealed class WebToolProvider(HttpClient client) : ToolProvider {
 			|| media_type.EndsWith("+xml", StringComparison.OrdinalIgnoreCase);
 	}
 
-	private static Encoding ResolveEncoding(string? charset) {
+	private static Encoding ResolveEncoding(string? header_charset, ReadOnlySpan<byte> payload) {
+		string? charset = header_charset?.Trim().Trim('"', '\'');
+		if (string.IsNullOrWhiteSpace(charset) && payload.Length > 0) {
+			string head = Encoding.ASCII.GetString(payload[..Math.Min(payload.Length, 4096)]);
+			Match match = MetaCharset.Match(head);
+			if (match.Success) {
+				charset = match.Groups[1].Value.Trim();
+			}
+		}
 		if (!string.IsNullOrWhiteSpace(charset)) {
+			string normalized = charset.ToLowerInvariant() switch {
+				"gb2312" or "gb_2312" or "gb_2312-80" or "gbk" or "x-gbk" or "csgb2312" => "gb18030",
+				string other => other
+			};
 			try {
-				return Encoding.GetEncoding(charset.Trim('"'));
+				return Encoding.GetEncoding(normalized);
 			}
 			catch (ArgumentException) { }
 		}

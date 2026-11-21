@@ -269,16 +269,24 @@ public sealed class MioHardeningTests {
 		using HttpClient owner = await host.LoginAsync("owner");
 
 		Task? orphan_call = null;
-		engine.Scripts.Enqueue(async (request, _, _) => {
+		engine.Scripts.Enqueue(async (request, _, token) => {
+			await request.InvokeAsync("send_message", new JsonObject { ["text"] = "已经回复完你了" }, token);
 			orphan_call = request.InvokeAsync("hung_tool", new JsonObject(), CancellationToken.None);
 			await started.Task.WaitAsync(TimeSpan.FromSeconds(3));
-			throw new InvalidOperationException("模拟内核崩溃退出");
+			return new("", "end_turn");
 		});
-		(await owner.PostAsJsonAsync("/api/conversations/conv:owner/messages", new { ClientMsgId = Database.Id(), Text = "触发卡死工具" }, Database.Json)).EnsureSuccessStatusCode();
+		HttpResponseMessage sent_resp = await owner.PostAsJsonAsync("/api/conversations/conv:owner/messages", new { ClientMsgId = Database.Id(), Text = "触发卡死工具" }, Database.Json);
+		sent_resp.EnsureSuccessStatusCode();
+		string msg_id = (await sent_resp.Content.ReadFromJsonAsync<JsonObject>())!["message"]!["message_id"]!.ToString();
 
 		List<JsonObject> first = await WaitTracesAsync(host, 1);
-		Assert.NotNull(first[0]["error_message"]);
+		Assert.Null(first[0]["error_message"]);
+		Assert.Equal("end_turn", first[0].Required("stop_reason"));
 		Assert.Equal("idle", orchestrator.Stage);
+		using (SqlSession session = host.Db.Open()) {
+			Assert.Equal("sent", session.One("SELECT status FROM messages WHERE message_id=$p0", msg_id)!.Required("status"));
+			Assert.Equal(1, session.Count("SELECT count(*) FROM audit_logs WHERE action='turn.tool_drain_timeout'"));
+		}
 
 		// Scope must NOT be deadlocked: next turn runs immediately.
 		engine.Scripts.Enqueue(async (request, _, token) => {
@@ -297,10 +305,16 @@ public sealed class MioHardeningTests {
 	}
 
 	[Fact]
-	public async Task WebFetchTruncatesHugePagesRejectsBinaryAndInvalidSchemes() {
+	public async Task WebFetchTruncatesHugePagesDecodesGbkAndRejectsBinaryAndInvalidSchemes() {
+		Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+		Encoding gbk = Encoding.GetEncoding("gb18030");
+		byte[] gbk_header_body = gbk.GetBytes("御坂澪中文站点：大肥鱼测试");
+		byte[] gb2312_meta_body = gbk.GetBytes("<html><head><meta charset=\"gb2312\"></head><body>旧中文网页正常解码</body></html>");
 		string huge = new('a', 600_000);
 		using var handler = new StubHttpHandler(req => req.RequestUri!.AbsolutePath switch {
 			"/huge" => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(huge, Encoding.UTF8, "text/html") },
+			"/gbk-header" => new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(gbk_header_body) { Headers = { ContentType = new MediaTypeHeaderValue("text/html") { CharSet = "gbk" } } } },
+			"/gb2312-meta" => new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(gb2312_meta_body) { Headers = { ContentType = new MediaTypeHeaderValue("text/html") } } },
 			"/bin" => new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent([0, 1, 2, 3]) { Headers = { ContentType = new MediaTypeHeaderValue("application/octet-stream") } } },
 			_ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("short", Encoding.UTF8, "text/plain") }
 		});
@@ -310,6 +324,12 @@ public sealed class MioHardeningTests {
 		string fetched = (await web.InvokeAsync("web_fetch", new JsonObject { ["url"] = "https://example.test/huge", ["max_chars"] = 1000 }, CancellationToken.None))!.ToString();
 		Assert.Contains("网页内容已截断", fetched);
 		Assert.True(fetched.Length < 1100);
+
+		string gbk_text = (await web.InvokeAsync("web_fetch", new JsonObject { ["url"] = "https://example.test/gbk-header" }, CancellationToken.None))!.ToString();
+		Assert.Equal("御坂澪中文站点：大肥鱼测试", gbk_text);
+
+		string meta_text = (await web.InvokeAsync("web_fetch", new JsonObject { ["url"] = "https://example.test/gb2312-meta" }, CancellationToken.None))!.ToString();
+		Assert.Contains("旧中文网页正常解码", meta_text);
 
 		string binary = (await web.InvokeAsync("web_fetch", new JsonObject { ["url"] = "https://example.test/bin" }, CancellationToken.None))!.ToString();
 		Assert.Contains("非文本内容", binary);
