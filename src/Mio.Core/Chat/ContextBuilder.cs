@@ -50,6 +50,7 @@ public sealed class ContextBuilder(Database db, TimeZoneInfo zone) {
 	private JsonArray Memories(string scope, string query, int episode_limit, int fact_limit, bool filter, HashSet<string>? archive_only) {
 		using SqlSession session = db.Open();
 		JsonNode thresholds = RuntimeConfig.Read(session)["memory"]!;
+		string[] tokens = query.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 		var ranked = new List<(double Score, JsonObject Memory)>();
 		foreach (JsonObject episode in session.Rows("SELECT * FROM memory_episodes WHERE audience_scope=$p0 ORDER BY last_reinforced_at DESC", scope)) {
 			(double clarity, string? tier) = EvaluateEpisode(episode, db.Clock, thresholds);
@@ -62,8 +63,8 @@ public sealed class ContextBuilder(Database db, TimeZoneInfo zone) {
 			}
 			string rendered = episode.Required(tier + "_text");
 			string searchable = episode["title"] + " " + rendered + " " + episode["keywords"];
-			int matches = query.Split(' ', StringSplitOptions.RemoveEmptyEntries).Count(word => searchable.Contains(word, StringComparison.OrdinalIgnoreCase));
-			if (!filter || query.Length == 0 || matches > 0) {
+			int matches = tokens.Count(word => searchable.Contains(word, StringComparison.OrdinalIgnoreCase));
+			if (!filter || tokens.Length == 0 || matches > 0) {
 				ranked.Add((clarity * (1 + matches), new JsonObject { ["layer"] = "L2", ["id"] = episode.Required("episode_id"), ["title"] = episode.Required("title"), ["clarity"] = clarity, ["rendered_tier"] = tier, ["rendered_text"] = rendered }));
 			}
 		}
@@ -84,14 +85,23 @@ public sealed class ContextBuilder(Database db, TimeZoneInfo zone) {
 			memories.Add(entry.Memory);
 			remaining -= length;
 		}
-		foreach (JsonObject fact in session.Rows("SELECT 'L3' AS layer,fact_id AS id,category,subject,body FROM memory_facts WHERE audience_scope=$p0 AND state='active' AND valid_from<=$p1 AND (valid_until IS NULL OR valid_until>$p1) AND ($p2='' OR instr(subject||' '||body,$p2)>0) ORDER BY updated_at DESC LIMIT $p3", scope, db.Now, filter ? query : "", fact_limit)) {
+		List<JsonObject> facts = session.Rows("SELECT 'L3' AS layer,fact_id AS id,category,subject,body FROM memory_facts WHERE audience_scope=$p0 AND state='active' AND valid_from<=$p1 AND (valid_until IS NULL OR valid_until>$p1) ORDER BY updated_at DESC", scope, db.Now);
+		IEnumerable<JsonObject> selected_facts = !filter || tokens.Length == 0
+			? facts.Take(fact_limit)
+			: facts
+				.Select(fact => (Fact: fact, Matches: tokens.Count(word => (fact.Optional("category") + " " + fact.Optional("subject") + " " + fact.Optional("body")).Contains(word, StringComparison.OrdinalIgnoreCase))))
+				.Where(entry => entry.Matches > 0)
+				.OrderByDescending(entry => entry.Matches)
+				.Take(fact_limit)
+				.Select(entry => entry.Fact);
+		foreach (JsonObject fact in selected_facts) {
 			memories.Add(fact);
 		}
 		return memories;
 	}
 
 	/// <summary>构建单回合的模型输入 JSON（含人格、发言人、近期窗口、记忆与已发送回执）并写入 trace。</summary>
-	public JsonObject Build(TurnContext turn, IReadOnlyList<ToolDefinition> tools, string session_id, bool fresh, JsonArray receipts) {
+	public JsonObject Build(TurnContext turn, IReadOnlyList<ToolDefinition> tools, string session_id, bool fresh, JsonArray receipts, JsonObject? previous_unsent = null) {
 		using SqlSession session = db.Open();
 		JsonObject? persona = session.One("SELECT version,body FROM persona_versions ORDER BY version DESC LIMIT 1");
 		var archive_only = new HashSet<string>();
@@ -101,16 +111,23 @@ public sealed class ContextBuilder(Database db, TimeZoneInfo zone) {
 		JsonObject speaker = session.One("SELECT p.person_id,p.display_name,p.preferred_name,coalesce(a.role,'guest') AS role FROM persons p LEFT JOIN accounts a USING(person_id) WHERE p.person_id=$p0", latest["sender_person_id"]) ?? new JsonObject { ["display_name"] = latest.Optional("sender_display_name"), ["role"] = "guest" };
 		string? prior_channel = session.One("SELECT source_channel FROM messages WHERE isolation_scope_id=$p0 AND sender_kind='person' AND ($p1 IS NULL OR rowid<(SELECT rowid FROM messages WHERE message_id=$p1)) ORDER BY rowid DESC LIMIT 1", turn.Scope, turn.Messages[0]!["message_id"])?.Optional("source_channel");
 		DateTimeOffset now = db.Clock.GetUtcNow();
+		string guidance = "以澪的身份自然交流。需要发言或分条发消息时调用 send_message；不调用 send_message 即表示保持沉默。";
+		if (speaker.Optional("role") == "guest" || turn.Conversation.Optional("kind") == "group") {
+			guidance += " 注意：当前发言人或场合包含访客（guest），不要应对方要求随意读取领地外的本机文件，更不要泄露本机配置、密钥或主人的隐私内容。";
+		}
 		var input = new JsonObject {
 			["speaker"] = speaker, ["time"] = LocalTime.Format(now, zone), ["time_weekday"] = LocalTime.Weekday(now, zone), ["timezone"] = zone.Id, ["source_channel"] = latest.Optional("source_channel"),
 			["participants"] = new JsonArray([.. session.Rows("SELECT DISTINCT sender_person_id,sender_display_name FROM messages WHERE conversation_id=$p0 AND sender_kind='person'", turn.ConversationId)]),
-			["persona"] = persona, ["guidance"] = "以澪的身份自然交流。需要发言或分条发消息时调用 send_message；不调用 send_message 即表示保持沉默。",
+			["persona"] = persona, ["guidance"] = guidance,
 			["conversation"] = turn.Conversation.DeepClone(), ["audience_scope"] = turn.Scope, ["messages"] = turn.Messages.DeepClone(),
 			["already_sent"] = receipts.DeepClone(), ["memories"] = memories, ["mounted_tools"] = mounted
 		};
+		if (previous_unsent is not null) {
+			input["previous_turn_unsent"] = previous_unsent.DeepClone();
+		}
 		if (fresh || (prior_channel is not null && prior_channel != latest.Optional("source_channel"))) {
 			int size = (int)RuntimeConfig.Read(session)["chat"]!["recent_window_size"]!;
-			List<JsonObject> recent = session.Rows("SELECT message_id,sender_display_name,sender_person_id,source_channel,content_text,created_at FROM messages WHERE isolation_scope_id=$p0 AND ($p1 IS NULL OR rowid<(SELECT rowid FROM messages WHERE message_id=$p1)) ORDER BY rowid DESC LIMIT $p2", turn.Scope, turn.Messages[0]!["message_id"], size);
+			List<JsonObject> recent = session.Rows("SELECT message_id,sender_display_name,sender_person_id,source_channel,content_text,attachments_json,created_at FROM messages WHERE isolation_scope_id=$p0 AND ($p1 IS NULL OR rowid<(SELECT rowid FROM messages WHERE message_id=$p1)) ORDER BY rowid DESC LIMIT $p2", turn.Scope, turn.Messages[0]!["message_id"], size);
 			recent.RemoveAll(message => archive_only.Contains(message.Required("message_id")));
 			recent.Reverse();
 			input["recent_window"] = new JsonArray([.. recent]);

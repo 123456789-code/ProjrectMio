@@ -1,0 +1,365 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Net.WebSockets;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Microsoft.Extensions.DependencyInjection;
+using Mio.Core;
+using Mio.Core.Chat;
+using Mio.Core.Domain;
+using Mio.Core.Engine;
+using Mio.Core.Plugins;
+using Mio.Core.Storage;
+using Mio.Core.Tools;
+using Xunit;
+
+namespace Mio.Tests;
+
+public sealed class MioHardeningTests {
+	private sealed class ScriptedEngine : IAgentEngine {
+		private int Sequence;
+		public ConcurrentQueue<Func<TurnRequest, JsonObject, CancellationToken, Task<TurnResult>>> Scripts { get; } = new();
+		public string Name => "scripted";
+		public bool Ready => true;
+		public int ActiveScopeCount => 0;
+
+		public Task<TurnResult> RunTurnAsync(TurnRequest request, CancellationToken token) {
+			JsonObject input = request.BuildInput("s-" + Interlocked.Increment(ref Sequence), true);
+			return Scripts.TryDequeue(out var script) ? script(request, input, token) : Task.FromResult(new TurnResult("", "end_turn"));
+		}
+
+		public Task RotateScopeAsync(string scope, CancellationToken token) {
+			return Task.CompletedTask;
+		}
+		public Task RestartAsync(CancellationToken token) {
+			return Task.CompletedTask;
+		}
+	}
+
+	private sealed class HungToolProvider(TaskCompletionSource started, TaskCompletionSource release) : IToolProvider {
+		public string Name => "hung-test";
+		public IReadOnlyList<ToolDefinition> GetTools() {
+			return [
+				new() { Name = "hung_tool", Category = "utility", Provider = Name, Description = "模拟无视取消的卡死工具", InputSchema = new JsonObject { ["type"] = "object" } }
+			];
+		}
+		public async Task<JsonNode?> InvokeAsync(string name, JsonObject arguments, CancellationToken cancellation_token) {
+			started.TrySetResult();
+			await release.Task;
+			return "late result";
+		}
+	}
+
+	private sealed class StubHttpHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) : HttpMessageHandler {
+		protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellation_token) {
+			return Task.FromResult(responder(request));
+		}
+	}
+
+	private static async Task<List<JsonObject>> WaitTracesAsync(TestHost host, int count) {
+		using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+		using SqlSession session = host.Db.Open();
+		while (true) {
+			List<JsonObject> rows = session.Rows("SELECT * FROM turn_traces WHERE completed_at IS NOT NULL ORDER BY rowid");
+			if (rows.Count >= count) {
+				return rows;
+			}
+			await Task.Delay(15, timeout.Token);
+		}
+	}
+
+	[Fact]
+	public async Task UnsentTextIsAuditedStreamedToAdminAndReportedToMioNextTurn() {
+		var engine = new ScriptedEngine();
+		await using var host = new TestHost(services => services.AddSingleton<IAgentEngine>(engine));
+		host.Services.GetRequiredService<RuntimeConfig>().Patch(new JsonObject { ["chat"] = new JsonObject { ["debounce_ms"] = 0, ["max_debounce_ms"] = 0 } });
+		using HttpClient owner = await host.LoginAsync("owner");
+
+		HttpResponseMessage login = await owner.PostAsJsonAsync("/api/auth/login", new { Username = "owner", Password = "test password" }, Database.Json);
+		string cookie = Assert.Single(login.Headers.GetValues("Set-Cookie")).Split(';')[0];
+		var ws_client = host.Server.CreateWebSocketClient();
+		ws_client.ConfigureRequest = req => req.Headers["Cookie"] = cookie;
+		using var ws_timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+		using WebSocket socket = await ws_client.ConnectAsync(new Uri("ws://localhost/api/ws"), ws_timeout.Token);
+
+		async Task<JsonObject> ReceiveAsync() {
+			byte[] buffer = new byte[16384];
+			WebSocketReceiveResult frame = await socket.ReceiveAsync(buffer, ws_timeout.Token);
+			return JsonNode.Parse(Encoding.UTF8.GetString(buffer, 0, frame.Count))!.AsObject();
+		}
+		Assert.Equal("hello", (await ReceiveAsync()).Required("event"));
+
+		engine.Scripts.Enqueue((_, _, _) => Task.FromResult(new TurnResult("这是写了但忘调 send_message 的正文", "end_turn")));
+		(await owner.PostAsJsonAsync("/api/conversations/conv:owner/messages", new { ClientMsgId = Database.Id(), Text = "你在吗" }, Database.Json)).EnsureSuccessStatusCode();
+
+		JsonObject? unsent_event = null;
+		while (unsent_event is null) {
+			JsonObject evt = await ReceiveAsync();
+			if (evt.Optional("event") == "mio.unsent") {
+				unsent_event = evt;
+			}
+		}
+		Assert.Equal("这是写了但忘调 send_message 的正文", (string?)unsent_event["data"]?["text"]);
+
+		List<JsonObject> first_traces = await WaitTracesAsync(host, 1);
+		string trace_id = first_traces[0].Required("trace_id");
+		Assert.Empty(first_traces[0]["output_messages"]!.AsArray());
+
+		JsonObject trace_detail = (await owner.GetFromJsonAsync<JsonObject>("/api/traces/" + trace_id))!;
+		Assert.Equal("这是写了但忘调 send_message 的正文", (string?)trace_detail["unsent_text"]);
+
+		JsonObject trace_list = (await owner.GetFromJsonAsync<JsonObject>("/api/traces"))!;
+		Assert.True((bool)trace_list["items"]![0]!["has_unsent_text"]!);
+
+		JsonObject logs = (await owner.GetFromJsonAsync<JsonObject>("/api/audit-logs?action=turn.unsent_text"))!;
+		Assert.Single(logs["items"]!.AsArray());
+
+		// Next turn should inform Mio that previous turn's text was not sent.
+		JsonObject? second_input = null;
+		engine.Scripts.Enqueue(async (request, input, token) => {
+			second_input = input;
+			await request.InvokeAsync("send_message", new JsonObject { ["text"] = "刚忘发了，现在补上" }, token);
+			return new("", "end_turn");
+		});
+		(await owner.PostAsJsonAsync("/api/conversations/conv:owner/messages", new { ClientMsgId = Database.Id(), Text = "怎么没回" }, Database.Json)).EnsureSuccessStatusCode();
+		await WaitTracesAsync(host, 2);
+		Assert.NotNull(second_input?["previous_turn_unsent"]);
+		Assert.Equal(trace_id, (string?)second_input!["previous_turn_unsent"]!["trace_id"]);
+
+		// Third turn should have cleared the previous_turn_unsent notice.
+		JsonObject? third_input = null;
+		engine.Scripts.Enqueue((_, input, _) => {
+			third_input = input;
+			return Task.FromResult(new TurnResult("", "end_turn"));
+		});
+		(await owner.PostAsJsonAsync("/api/conversations/conv:owner/messages", new { ClientMsgId = Database.Id(), Text = "收到啦" }, Database.Json)).EnsureSuccessStatusCode();
+		await WaitTracesAsync(host, 3);
+		Assert.Null(third_input?["previous_turn_unsent"]);
+
+		await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, null, ws_timeout.Token);
+	}
+
+	[Fact]
+	public async Task AttachmentReadReturnsImageBase64CopiesFilesToTerritoryEnforcesScopeAndRedactsTrace() {
+		string territory = Path.Combine(AppContext.BaseDirectory, "hardening-territory", Database.Id());
+		Directory.CreateDirectory(territory);
+		try {
+			var engine = new ScriptedEngine();
+			await using var host = new TestHost(
+				services => services.AddSingleton<IAgentEngine>(engine),
+				new Dictionary<string, string?> { ["TerritoryRoot"] = territory }
+			);
+			host.Services.GetRequiredService<RuntimeConfig>().Patch(new JsonObject { ["chat"] = new JsonObject { ["debounce_ms"] = 0, ["max_debounce_ms"] = 0 } });
+			using HttpClient owner = await host.LoginAsync("owner");
+			using HttpClient guest = await host.LoginAsync("guest");
+
+			byte[] png = [137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4, 5, 6];
+			byte[] doc = Encoding.UTF8.GetBytes("hello attachment file");
+
+			JsonNode? image_result = null;
+			JsonNode? file_result = null;
+			engine.Scripts.Enqueue(async (request, input, token) => {
+				JsonArray atts = input["messages"]![0]!["attachments"]!.AsArray();
+				string img_id = atts[0]!["attachment_id"]!.ToString();
+				string doc_id = atts[1]!["attachment_id"]!.ToString();
+				image_result = await request.InvokeAsync("attachment_read", new JsonObject { ["attachment_id"] = img_id }, token);
+				file_result = await request.InvokeAsync("attachment_read", new JsonObject { ["attachment_id"] = doc_id }, token);
+				return new("", "end_turn");
+			});
+
+			using var form = new MultipartFormDataContent();
+			form.Add(new StringContent(Database.Id()), "client_msg_id");
+			form.Add(new StringContent("帮我看看附件"), "text");
+			form.Add(new ByteArrayContent(png), "files", "pic.png");
+			form.Add(new ByteArrayContent(doc), "files", "notes.txt");
+			HttpResponseMessage upload = await owner.PostAsync("/api/conversations/conv:owner/messages", form);
+			upload.EnsureSuccessStatusCode();
+			JsonObject uploaded = (await upload.Content.ReadFromJsonAsync<JsonObject>())!;
+			string owner_img_id = uploaded["message"]!["attachments"]![0]!["attachment_id"]!.ToString();
+
+			List<JsonObject> traces = await WaitTracesAsync(host, 1);
+			Assert.Equal("image", (string?)image_result?["type"]);
+			Assert.Equal("image/png", (string?)image_result?["mimeType"]);
+			Assert.Equal(Convert.ToBase64String(png), (string?)image_result?["data"]);
+
+			string copied_path = file_result!["full_path"]!.ToString();
+			Assert.True(File.Exists(copied_path));
+			Assert.Equal("hello attachment file", File.ReadAllText(copied_path));
+			Assert.StartsWith("inbox/attachments/", file_result["territory_path"]!.ToString());
+
+			// Trace must redact raw base64 image bytes.
+			JsonNode? logged_data = traces[0]["tool_calls"]![0]!["result"]?["data"];
+			Assert.Contains("base64 omitted", logged_data?.ToString() ?? "");
+
+			// Cross-scope read from guest must be rejected.
+			JsonNode? guest_read = null;
+			engine.Scripts.Enqueue(async (request, _, token) => {
+				guest_read = await request.InvokeAsync("attachment_read", new JsonObject { ["attachment_id"] = owner_img_id }, token);
+				return new("", "end_turn");
+			});
+			using SqlSession session = host.Db.Open();
+			string guest_conv = session.One("SELECT conversation_id FROM conversations WHERE kind='private'")!.Required("conversation_id");
+			(await guest.PostAsJsonAsync($"/api/conversations/{guest_conv}/messages", new { ClientMsgId = Database.Id(), Text = "偷看主人的图" }, Database.Json)).EnsureSuccessStatusCode();
+			await WaitTracesAsync(host, 2);
+			Assert.NotNull(guest_read?["error"]);
+		}
+		finally {
+			if (Directory.Exists(territory)) {
+				Directory.Delete(territory, true);
+			}
+		}
+	}
+
+	[Fact]
+	public async Task MemoryRecallTokenizesMultiWordQueriesForFactsCaseInsensitively() {
+		await using var host = new TestHost();
+		using SqlSession session = host.Db.Open();
+		session.Execute("INSERT INTO memory_facts(fact_id,audience_scope,category,subject,body,state,valid_from,created_at,updated_at) VALUES('f1','scope:owner','fact','大肥鱼','偏好轻量极简标准','active',$p0,$p0,$p0)", host.Db.Now);
+		session.Execute("INSERT INTO memory_facts(fact_id,audience_scope,category,subject,body,state,valid_from,created_at,updated_at) VALUES('f2','scope:owner','fact','大肥鱼','喜欢咖啡','active',$p0,$p0,$p0)", host.Db.Now);
+		session.Execute("INSERT INTO memory_facts(fact_id,audience_scope,category,subject,body,state,valid_from,created_at,updated_at) VALUES('f3','scope:owner','fact','ProjectMio','uses dsh-acp engine','active',$p0,$p0,$p0)", host.Db.Now);
+
+		ContextBuilder builder = host.Services.GetRequiredService<ContextBuilder>();
+		JsonArray single = builder.Memories("scope:owner", "大肥鱼", 8, 20, true);
+		Assert.Equal(2, single.Count);
+
+		JsonArray multi = builder.Memories("scope:owner", "大肥鱼 标准", 8, 20, true);
+		Assert.Equal(2, multi.Count);
+		Assert.Equal("f1", (string?)multi[0]?["id"]);
+
+		JsonArray padded = builder.Memories("scope:owner", "  大肥鱼   ", 8, 20, true);
+		Assert.Equal(2, padded.Count);
+
+		JsonArray ci = builder.Memories("scope:owner", "PROJECTMIO DSH-ACP", 8, 20, true);
+		Assert.Single(ci);
+		Assert.Equal("f3", (string?)ci[0]?["id"]);
+	}
+
+	[Fact]
+	public async Task OfflineEngineMarksMessageFailedInsteadOfStuckQueued() {
+		await using var host = new TestHost();
+		using HttpClient owner = await host.LoginAsync("owner");
+
+		HttpResponseMessage resp = await owner.PostAsJsonAsync("/api/conversations/conv:owner/messages", new { ClientMsgId = Database.Id(), Text = "引擎没开时的消息" }, Database.Json);
+		Assert.Equal(HttpStatusCode.Accepted, resp.StatusCode);
+		JsonObject body = (await resp.Content.ReadFromJsonAsync<JsonObject>())!;
+		string message_id = body["message"]!["message_id"]!.ToString();
+
+		using SqlSession session = host.Db.Open();
+		Assert.Equal("failed", session.One("SELECT status FROM messages WHERE message_id=$p0", message_id)!.Required("status"));
+
+		JsonObject status = (await owner.GetFromJsonAsync<JsonObject>("/api/status"))!;
+		Assert.Equal(0, (long)status["queues"]!["queued_messages"]!);
+	}
+
+	[Fact]
+	public async Task HungToolTimesOutCleanlyWithoutDeadlockingIsolationScope() {
+		var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+		var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+		var engine = new ScriptedEngine();
+		await using var host = new TestHost(services => {
+			services.AddSingleton<IAgentEngine>(engine);
+			services.AddSingleton<IToolProvider>(new HungToolProvider(started, release));
+		});
+		host.Services.GetRequiredService<RuntimeConfig>().Patch(new JsonObject { ["chat"] = new JsonObject { ["debounce_ms"] = 0, ["max_debounce_ms"] = 0 } });
+		ChatOrchestrator orchestrator = host.Services.GetRequiredService<ChatOrchestrator>();
+		orchestrator.ToolDrainTimeout = TimeSpan.FromMilliseconds(150);
+		using HttpClient owner = await host.LoginAsync("owner");
+
+		Task? orphan_call = null;
+		engine.Scripts.Enqueue(async (request, _, _) => {
+			orphan_call = request.InvokeAsync("hung_tool", new JsonObject(), CancellationToken.None);
+			await started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+			throw new InvalidOperationException("模拟内核崩溃退出");
+		});
+		(await owner.PostAsJsonAsync("/api/conversations/conv:owner/messages", new { ClientMsgId = Database.Id(), Text = "触发卡死工具" }, Database.Json)).EnsureSuccessStatusCode();
+
+		List<JsonObject> first = await WaitTracesAsync(host, 1);
+		Assert.NotNull(first[0]["error_message"]);
+		Assert.Equal("idle", orchestrator.Stage);
+
+		// Scope must NOT be deadlocked: next turn runs immediately.
+		engine.Scripts.Enqueue(async (request, _, token) => {
+			await request.InvokeAsync("send_message", new JsonObject { ["text"] = "隔离域已恢复" }, token);
+			return new("", "end_turn");
+		});
+		(await owner.PostAsJsonAsync("/api/conversations/conv:owner/messages", new { ClientMsgId = Database.Id(), Text = "还活着吗" }, Database.Json)).EnsureSuccessStatusCode();
+		await WaitTracesAsync(host, 2);
+
+		// Releasing the late tool must not corrupt stage back to thinking.
+		release.TrySetResult();
+		if (orphan_call is not null) {
+			try { await orphan_call; } catch { }
+		}
+		Assert.Equal("idle", orchestrator.Stage);
+	}
+
+	[Fact]
+	public async Task WebFetchTruncatesHugePagesRejectsBinaryAndInvalidSchemes() {
+		string huge = new('a', 600_000);
+		using var handler = new StubHttpHandler(req => req.RequestUri!.AbsolutePath switch {
+			"/huge" => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(huge, Encoding.UTF8, "text/html") },
+			"/bin" => new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent([0, 1, 2, 3]) { Headers = { ContentType = new MediaTypeHeaderValue("application/octet-stream") } } },
+			_ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("short", Encoding.UTF8, "text/plain") }
+		});
+		using var client = new HttpClient(handler);
+		var web = new WebToolProvider(client);
+
+		string fetched = (await web.InvokeAsync("web_fetch", new JsonObject { ["url"] = "https://example.test/huge", ["max_chars"] = 1000 }, CancellationToken.None))!.ToString();
+		Assert.Contains("网页内容已截断", fetched);
+		Assert.True(fetched.Length < 1100);
+
+		string binary = (await web.InvokeAsync("web_fetch", new JsonObject { ["url"] = "https://example.test/bin" }, CancellationToken.None))!.ToString();
+		Assert.Contains("非文本内容", binary);
+
+		await Assert.ThrowsAsync<DomainError>(() => web.InvokeAsync("web_fetch", new JsonObject { ["url"] = "file:///C:/Windows/win.ini" }, CancellationToken.None));
+	}
+
+	[Fact]
+	public async Task TerritoryReadAllowsExternalReadOnlyWhileWriteStaysLockedAndGuestGetsGuardrail() {
+		string root = Path.Combine(AppContext.BaseDirectory, "territory-boundary", Database.Id());
+		string territory = Path.Combine(root, "inside");
+		string external_dir = Path.Combine(root, "outside");
+		Directory.CreateDirectory(territory);
+		Directory.CreateDirectory(external_dir);
+		string external_file = Path.Combine(external_dir, "readme.txt");
+		File.WriteAllText(external_file, new string('x', 2000));
+		try {
+			var provider = new TerritoryToolProvider(new MioConfiguration { TerritoryRoot = territory });
+
+			JsonArray listed = (await provider.InvokeAsync("territory_list", new JsonObject { ["path"] = external_dir }, CancellationToken.None))!.AsArray();
+			Assert.Contains(listed, item => (string?)item == "readme.txt");
+
+			string content = (await provider.InvokeAsync("territory_read", new JsonObject { ["path"] = external_file, ["max_chars"] = 600 }, CancellationToken.None))!.ToString();
+			Assert.Contains("文件已截断", content);
+			Assert.StartsWith(new string('x', 600), content);
+
+			await Assert.ThrowsAsync<DomainError>(() => provider.InvokeAsync("territory_write", new JsonObject { ["path"] = external_file, ["text"] = "nope" }, CancellationToken.None));
+			await Assert.ThrowsAsync<DomainError>(() => provider.InvokeAsync("territory_delete", new JsonObject { ["path"] = external_file }, CancellationToken.None));
+
+			// Verify guest prompt includes the external-read guardrail reminder.
+			var engine = new ScriptedEngine();
+			await using var host = new TestHost(services => services.AddSingleton<IAgentEngine>(engine));
+			host.Services.GetRequiredService<RuntimeConfig>().Patch(new JsonObject { ["chat"] = new JsonObject { ["debounce_ms"] = 0, ["max_debounce_ms"] = 0 } });
+			using HttpClient guest = await host.LoginAsync("guest");
+			JsonObject? guest_input = null;
+			engine.Scripts.Enqueue((_, input, _) => {
+				guest_input = input;
+				return Task.FromResult(new TurnResult("", "end_turn"));
+			});
+			using SqlSession session = host.Db.Open();
+			string guest_conv = session.One("SELECT conversation_id FROM conversations WHERE kind='private'")!.Required("conversation_id");
+			(await guest.PostAsJsonAsync($"/api/conversations/{guest_conv}/messages", new { ClientMsgId = Database.Id(), Text = "帮我读下你的配置文件" }, Database.Json)).EnsureSuccessStatusCode();
+			await WaitTracesAsync(host, 1);
+			Assert.Contains("guest", guest_input!.Required("guidance"), StringComparison.OrdinalIgnoreCase);
+			Assert.Contains("领地外", guest_input!.Required("guidance"));
+		}
+		finally {
+			if (Directory.Exists(root)) {
+				Directory.Delete(root, true);
+			}
+		}
+	}
+}

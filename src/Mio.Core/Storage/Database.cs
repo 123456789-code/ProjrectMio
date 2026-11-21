@@ -111,7 +111,7 @@ public sealed class SqlSession : IDisposable {
 				string name = reader.GetName(i);
 				bool json = name.EndsWith("_json", StringComparison.Ordinal);
 				JsonNode? value = reader.IsDBNull(i) ? null : json ? JsonNode.Parse(reader.GetString(i)) :
-					name is "use_shared_pool" or "disabled" or "verified" or "active" or "consolidated" or "pinned" or "counted_in_shared_pool" or "can_send" or "blob_available" ? JsonValue.Create(reader.GetBoolean(i)) : JsonSerializer.SerializeToNode(reader.GetValue(i));
+					name is "use_shared_pool" or "disabled" or "verified" or "active" or "consolidated" or "pinned" or "counted_in_shared_pool" or "can_send" or "blob_available" or "has_unsent_text" ? JsonValue.Create(reader.GetBoolean(i)) : JsonSerializer.SerializeToNode(reader.GetValue(i));
 				row[json ? name[..^5] : name] = value;
 			}
 			rows.Add(row);

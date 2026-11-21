@@ -17,7 +17,8 @@ internal static class Observatory {
 			int size = Math.Max(1, limit ?? 30);
 			List<JsonObject> rows = session.Rows("""
 				SELECT trace_id,conversation_id,trigger_kind,started_at,completed_at,engine_name,stop_reason,error_message,
-				json_array_length(tool_calls_json) AS tool_call_count,json_array_length(injected_memories_json) AS injected_memory_count
+				json_array_length(tool_calls_json) AS tool_call_count,json_array_length(injected_memories_json) AS injected_memory_count,
+				EXISTS(SELECT 1 FROM audit_logs a WHERE a.action='turn.unsent_text' AND a.target_id=turn_traces.trace_id) AS has_unsent_text
 				FROM turn_traces WHERE ($p0 IS NULL OR conversation_id=$p0) AND
 				($p1 IS NULL OR (started_at,rowid)<(SELECT started_at,rowid FROM turn_traces WHERE trace_id=$p1))
 				ORDER BY started_at DESC,rowid DESC LIMIT $p2
@@ -30,7 +31,12 @@ internal static class Observatory {
 		});
 		admin.MapGet("/traces/{trace_id}", (string trace_id, Database db) => {
 			using SqlSession session = db.Open();
-			return session.One("SELECT * FROM turn_traces WHERE trace_id=$p0", trace_id) ?? throw DomainError.Missing();
+			JsonObject trace = session.One("SELECT * FROM turn_traces WHERE trace_id=$p0", trace_id) ?? throw DomainError.Missing();
+			JsonObject? unsent = session.One("SELECT detail_json FROM audit_logs WHERE action='turn.unsent_text' AND target_id=$p0 ORDER BY rowid DESC LIMIT 1", trace_id);
+			if (unsent?["detail"]?["text"] is JsonNode text) {
+				trace["unsent_text"] = text.DeepClone();
+			}
+			return trace;
 		});
 		admin.MapGet("/tools", (PluginHost plugins) => new { Items = plugins.Tools() });
 		admin.MapGet("/memory/episodes", (Database db, string? scope, bool? include_disabled, string? q, int? limit) => {

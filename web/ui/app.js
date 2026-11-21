@@ -588,6 +588,13 @@
 
     if (event === 'initiative.event') {
       if (S.view === 'observatory' && S.obsTab === 'initiative') loadObsInitiative();
+      return;
+    }
+
+    if (event === 'mio.unsent') {
+      const len = data?.length ?? (data?.text ? data.text.length : 0);
+      toast(`澪本轮生成了 ${len} 字正文但未调用 send_message，可在观测台查看`, 'warn');
+      if (S.view === 'observatory' && S.obsTab === 'traces') loadObsTraces();
     }
   }
 
@@ -783,7 +790,7 @@
       if (first) cls.push('first');
       if (last) cls.push('last');
       if (m._localState === 'sending') cls.push('sending');
-      if (m._localState === 'failed') cls.push('failed');
+      if (m._localState === 'failed' || m.status === 'failed') cls.push('failed');
 
       const bubble = h('div', { class: 'bubble' });
       if (!mine && !isMio && first && m.sender_display_name) {
@@ -846,6 +853,8 @@
           class: 'retry',
           onclick: () => retryLocalMessage(m)
         }, '重试'));
+      } else if (m.status === 'failed') {
+        meta.append(h('span', { class: 'err' }, '处理失败（内核未就绪或本轮异常）'));
       }
       if (Array.isArray(m.deliveries) && m.deliveries.length) {
         for (const d of m.deliveries) {
@@ -1086,6 +1095,7 @@
               h('small', null, `${fmtDateTime(tr.started_at)} · 引擎 ${tr.engine_name || '—'} · 记忆 ${tr.injected_memory_count ?? 0} 条 · 工具 ${tr.tool_call_count ?? 0} 次 · ${tr.stop_reason || '—'}`)
             ),
             h('div', { class: 'row-end' },
+              tr.has_unsent_text ? h('span', { class: 'tag warn' }, '含未发出正文') : null,
               h('span', { class: `tag ${ok ? 'ok' : 'err'}` }, ok ? '完成' : '异常'),
               h('button', {
                 type: 'button',
@@ -1119,6 +1129,13 @@
         h('span', null, '时间'), h('b', null, `${fmtDateTime(tr.started_at)} → ${fmtDateTime(tr.completed_at)}`),
         h('span', null, '结果'), h('b', null, tr.error_message ? `错误：${tr.error_message}` : (tr.stop_reason || '正常结束'))
       ));
+
+      if (tr.unsent_text) {
+        wrap.append(
+          h('h4', { style: 'margin:10px 0 4px;font-size:13px;color:var(--warn)' }, '未发出正文（本轮未调用 send_message）'),
+          h('pre', { class: 'json-pre', style: 'white-space:pre-wrap' }, tr.unsent_text)
+        );
+      }
 
       const mi = tr.model_input || {};
       if (mi.persona_version != null || mi.context_header) {
@@ -1780,7 +1797,6 @@
   }
 
   // ---------- 权限审批中心 ----------
-  let awScopeSeg;
   let awDurationSeg;
 
   function startAwTimer() {
@@ -1817,7 +1833,7 @@
     const revoke = $('#awRevoke');
     if (!badge) return;
     if (w && parseDate(w.expires_at)?.getTime() > Date.now()) {
-      const scopeLabel = w.scope === 'all_tools' ? '全部工具（高权）' : '仅领地外只读';
+      const scopeLabel = w.scope === 'all_tools' ? '领地外高权操作（all_tools）' : '仅领地外只读（旧记录）';
       badge.className = w.scope === 'all_tools' ? 'tag warn' : 'tag ok';
       badge.textContent = `生效中 · 剩余 ${fmtCountdown(w.expires_at)}`;
       desc.textContent = `当前窗口范围：${scopeLabel} · 截止 ${fmtDateTime(w.expires_at)} · 说明：${w.reason || '无'}`;
@@ -1827,7 +1843,7 @@
       S.activeAutoWindow = null;
       badge.className = 'tag mute';
       badge.textContent = '未开启';
-      desc.textContent = '开启后可在指定时间内自动放行匹配范围的操作，倒计时结束自动关闭，随时可一键急停。';
+      desc.textContent = '开启后可在指定时间内自动放行领地外高权工具操作（如领地外 Shell 执行；领地外只读已免审批），倒计时结束自动关闭，随时可一键急停。';
       revoke.hidden = true;
       stopAwTimer();
     }
@@ -2385,23 +2401,20 @@
     });
 
     // 审批中心控件
-    awScopeSeg = seg($('#awScope'));
     awDurationSeg = seg($('#awDuration'));
     $('#refreshApprovals').addEventListener('click', loadApprovals);
 
     $('#awOpen').addEventListener('click', async e => {
       const btn = e.currentTarget;
-      const scope = awScopeSeg.value;
+      const scope = 'all_tools';
       const minutes = parseInt(awDurationSeg.value, 10) || 60;
       const reason = $('#awReason').value.trim() || '管理员开启限时自动批准';
-      if (scope === 'all_tools') {
-        const ok = await confirmBox(
-          '确认开启「全部工具（高权）」自动批准？',
-          `在接下来的 ${minutes} 分钟内，澪执行所有领地外与本机工具操作都将被自动放行，直到倒计时结束或你点击一键急停。`,
-          true
-        );
-        if (!ok) return;
-      }
+      const ok = await confirmBox(
+        '确认开启「领地外高权操作」自动批准？',
+        `在接下来的 ${minutes} 分钟内，澪执行所有领地外高权工具操作都将被自动放行，直到倒计时结束或你点击一键急停。`,
+        true
+      );
+      if (!ok) return;
       await busy(btn, async () => {
         const w = await api('/api/approvals/auto-window', {
           method: 'POST',

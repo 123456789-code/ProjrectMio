@@ -56,8 +56,23 @@ internal sealed class McpBridge(MioConfiguration settings, TraySecret secret) {
 		case "tools/call":
 			JsonObject parameters = frame["params"]!.AsObject();
 			JsonNode? value = await turn.InvokeAsync(parameters.Required("name"), parameters["arguments"]?.AsObject() ?? [], ctx.RequestAborted);
-			JsonNode content = value is JsonObject image && image.Optional("type") == "image" ? image : new JsonObject { ["type"] = "text", ["text"] = value?.ToJsonString(TurnRequest.PromptJson) ?? "null" };
-			reply["result"] = new JsonObject { ["content"] = new JsonArray(content), ["isError"] = value is JsonObject obj && obj.ContainsKey("error") };
+			var contents = new JsonArray();
+			if (value is JsonObject image && image.Optional("type") == "image" && image["mimeType"] is not null && image["data"] is not null) {
+				contents.Add(new JsonObject { ["type"] = "image", ["mimeType"] = image["mimeType"]!.DeepClone(), ["data"] = image["data"]!.DeepClone() });
+				var meta = new JsonObject();
+				foreach ((string key, JsonNode? item) in image) {
+					if (key is not ("type" or "mimeType" or "data") && item is not null) {
+						meta[key] = item.DeepClone();
+					}
+				}
+				if (meta.Count > 0) {
+					contents.Add(new JsonObject { ["type"] = "text", ["text"] = meta.ToJsonString(TurnRequest.PromptJson) });
+				}
+			}
+			else {
+				contents.Add(new JsonObject { ["type"] = "text", ["text"] = value?.ToJsonString(TurnRequest.PromptJson) ?? "null" });
+			}
+			reply["result"] = new JsonObject { ["content"] = contents, ["isError"] = value is JsonObject obj && obj.ContainsKey("error") };
 			break;
 		default:
 			reply["error"] = new JsonObject { ["code"] = -32601, ["message"] = "Method not found" };

@@ -336,11 +336,12 @@ E:\code\ProjrectMio\
 | `quiet_until` | `at` (`ISO 8601` 或 `clear`) | 设置或清除自主活动静音期 |
 | `runtime_status` | 无 | 让澪自己查看宿主、通道插件、队列、额度、当前可用工具及审批状态 |
 | `persona_reference_image` | 无 | 查看角色设定图鉴原图（若存在） |
+| `attachment_read` | `attachment_id` | 读取当前隔离域内的聊天附件（图片原样返回 MCP image content，其他文件拷入领地 `inbox/attachments/` 并返回路径） |
 
 ### 可开关实用插件（独立注册）
-- 自由领地文件读写（`TerritoryRoot`，默认 `D:\Fish` / Linux 可配任意目录）
+- 文件工具（`TerritoryRoot`，默认 `D:\Fish` / Linux 可配任意目录）：领地内自由读写删；领地外允许只读（`territory_read` / `territory_list`，面对 `guest` 访客时提醒勿随意读取），写删严锁领地内
 - 终端命令执行（Windows 用 `pwsh`，Linux 用 `bash`；领地内直行，领地外走 WebUI 审批）
-- 网页搜索与抓取、Python 执行、文档/PDF 解析（含缺 CMap 页图渲染）
+- 网页抓取（`web_fetch` 流式限额读取与截断）、Python 执行
 
 ### 独立通道插件契约（`IChannelPlugin`）
 - `ChannelId`、`ChannelType`（如 `qq`、`telegram`）、`DisplayName`

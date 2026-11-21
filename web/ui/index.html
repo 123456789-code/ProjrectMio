@@ -143,7 +143,7 @@
   <!-- 审批中心 -->
   <section class="view view-page" data-view="approvals" hidden>
    <header class="page-head">
-    <div><h1>权限审批中心</h1><p>仅限管理员在 WebUI 批准领地外操作，严禁通过 QQ 批准</p></div>
+    <div><h1>权限审批中心</h1><p>仅限管理员在 WebUI 批准领地外高权操作（领地外只读已直接放开），严禁通过 QQ 批准</p></div>
     <button class="btn ghost" id="refreshApprovals"><svg><use href="#i-refresh"/></svg>刷新</button>
    </header>
    <article class="card">
@@ -151,14 +151,11 @@
      <h2 class="pill"><svg><use href="#i-shield"/></svg>限时自动批准窗口</h2>
      <span id="awBadge" class="tag mute">未开启</span>
     </div>
-    <p id="awDesc" class="note" style="margin-bottom:14px">开启后可在指定时间内自动放行匹配范围的操作，倒计时结束自动关闭，随时可一键急停。</p>
+    <p id="awDesc" class="note" style="margin-bottom:14px">开启后可在指定时间内自动放行领地外高权工具操作（如领地外 Shell 执行；领地外只读已免审批），倒计时结束自动关闭，随时可一键急停。</p>
     <div class="grid-2" style="margin-bottom:12px">
      <div class="field">
       <span>自动批准范围</span>
-      <div class="seg" id="awScope" role="radiogroup">
-       <button type="button" data-v="territory_external_readonly" aria-checked="true">仅领地外只读</button>
-       <button type="button" data-v="all_tools">全部工具（高权）</button>
-      </div>
+      <p class="note" style="margin:6px 0 0">领地外高权工具操作（all_tools）· 领地外只读已直接放开，无需审批</p>
      </div>
      <div class="field">
       <span>持续时长</span>

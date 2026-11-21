@@ -229,7 +229,8 @@
 | `hello` | 当前连接 | `{ "server_version": "1.0.0", "role": "owner", "unread_approvals": 0 }` |
 | `message.created` | 有权看该会话的连接 | `{ "conversation_id": "...", "message": { ... } }` |
 | `message.updated` | 有权看该会话的连接 | `{ "conversation_id": "...", "message_id": "...", "status": "sent", "deliveries": [...] }` |
-| `mio.status` | 有权看该会话的连接 | `{ "conversation_id": "...", "state": "thinking\|tool_running\|waiting_approval\|idle", "detail": "正在翻阅历史档案...", "trace_id": "..." }` |
+| `mio.status` | 有权看该会话的连接 | `{ "conversation_id": "...", "state": "thinking\|tool_running\|waiting_approval\|idle\|offline", "detail": "正在翻阅历史档案...", "trace_id": "..." }` |
+| `mio.unsent` | `owner` / `root` | `{ "conversation_id": "...", "trace_id": "...", "trigger_kind": "chat", "stop_reason": "end_turn", "text": "...", "preview": "...", "length": 120 }` |
 | `delivery.updated` | `owner` / `root` / 相关会话 | `{ "delivery_id": "...", "message_id": "...", "channel_type": "qq", "status": "accepted\|failed\|queued", "meaning": "...", "error_message": null }` |
 | `approval.requested` | `owner` / `root` | 完整 `Approval` 对象（前端立刻弹窗提醒） |
 | `approval.resolved` | `owner` / `root` | `{ "approval_id": "...", "status": "approved\|denied\|auto_approved\|expired", "resolved_at": "..." }` |
@@ -383,7 +384,7 @@
     "reason": "离开电脑 1 小时，允许自动只读排查"
   }
   ```
-  > `scope` 枚举：`territory_external_readonly`（领地外只读类操作）| `all_tools`（全部工具操作，前端需二次确认提示）；`duration_minutes` 范围 `1`–`720`。
+  > `scope` 枚举：`all_tools`（领地外高权工具操作，前端统一采用此范围并二次确认）| `territory_external_readonly`（历史兼容保留，领地外只读现已直接免审批放开）；`duration_minutes` 范围 `1`–`720`。
   响应 `201 Created`：新窗口对象（同时通过 WS 广播 `auto_approval.updated`）。
 - `DELETE /api/approvals/auto-window`（一键急停撤销当前自动批准窗口）→ `204 No Content`。
 

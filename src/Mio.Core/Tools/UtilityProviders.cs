@@ -1,4 +1,5 @@
 ﻿using System.Diagnostics;
+using System.Text;
 using System.Text.Json.Nodes;
 using Mio.Core.Chat;
 using Mio.Core.Domain;
@@ -32,29 +33,80 @@ internal sealed class Territory(MioConfiguration settings) {
 	}
 }
 
-/// <summary>领地文件工具，允许澪在自己的领地目录内列出、读写和删除文件。</summary>
+/// <summary>文件工具：领地内可直接读写删；领地外仅限只读（写入与删除严格锁定在 TerritoryRoot 内）。</summary>
 public sealed class TerritoryToolProvider(MioConfiguration settings) : ToolProvider {
+	private const int DEFAULT_READ_CHARS = 40_000;
+	private const int MAX_READ_CHARS = 200_000;
+	private const int MAX_LIST_ENTRIES = 500;
 	private readonly Territory Area = new(settings);
 	public override string Name => "documents";
 	public override IReadOnlyList<ToolDefinition> GetTools() {
-		return [Define("territory_list", "列出领地目录", "path?"), Define("territory_read", "读取领地文件", "path"), Define("territory_write", "写入领地文件", "path text"), Define("territory_delete", "删除领地文件", "path")];
+		return [
+			Define("territory_list", "列出目录内容（默认领地内，也支持领地外只读；对方为 guest 时不要随意读取领地外目录）", "path?"),
+			Define("territory_read", "读取文本文件（默认领地内，也支持领地外只读，超长自动截断；对方为 guest 时不要随意读取领地外文件）", "path max_chars?"),
+			Define("territory_write", "写入领地内文件（仅限领地内）", "path text"),
+			Define("territory_delete", "删除领地内文件（仅限领地内）", "path")
+		];
+	}
+
+	private string ResolveReadPath(string? raw) {
+		if (string.IsNullOrWhiteSpace(raw) || raw == ".") {
+			return Area.Resolve(".");
+		}
+		return Path.IsPathRooted(raw) ? Path.GetFullPath(raw) : Path.GetFullPath(raw, Area.Root);
 	}
 
 	public override async Task<JsonNode?> InvokeAsync(string name, JsonObject arguments, CancellationToken cancellation_token) {
-		string path = Area.Resolve(arguments.Optional("path") ?? ".");
 		switch (name) {
-		case "territory_list":
-			Directory.CreateDirectory(Area.Resolve("."));
-			return new JsonArray([.. Directory.EnumerateFileSystemEntries(path).Select(entry => JsonValue.Create(Path.GetFileName(entry)))]);
-		case "territory_read":
-			return await File.ReadAllTextAsync(path, cancellation_token);
-		case "territory_write":
+		case "territory_list": {
+			string? raw = arguments.Optional("path");
+			string path = ResolveReadPath(raw);
+			if (string.IsNullOrWhiteSpace(raw) || raw == ".") {
+				Directory.CreateDirectory(path);
+			}
+			var entries = new JsonArray();
+			int total = 0;
+			foreach (string entry in Directory.EnumerateFileSystemEntries(path)) {
+				total++;
+				if (entries.Count < MAX_LIST_ENTRIES) {
+					entries.Add(JsonValue.Create(Path.GetFileName(entry)));
+				}
+			}
+			if (total > MAX_LIST_ENTRIES) {
+				entries.Add(JsonValue.Create($"... (目录已截断，仅返回前 {MAX_LIST_ENTRIES} 项，共 {total} 项)"));
+			}
+			return entries;
+		}
+		case "territory_read": {
+			string path = ResolveReadPath(arguments.Required("path"));
+			int max_chars = Math.Clamp(arguments.Number("max_chars") ?? DEFAULT_READ_CHARS, 500, MAX_READ_CHARS);
+			long file_bytes = new FileInfo(path).Length;
+			using var reader = new StreamReader(path);
+			char[] buffer = new char[max_chars + 1];
+			int read = 0;
+			while (read < buffer.Length) {
+				int chunk = await reader.ReadAsync(buffer.AsMemory(read, buffer.Length - read), cancellation_token);
+				if (chunk == 0) {
+					break;
+				}
+				read += chunk;
+			}
+			if (read > max_chars) {
+				return new string(buffer, 0, max_chars) + $"\n\n[文件已截断：仅返回前 {max_chars} 字符，原文件共 {file_bytes} 字节]";
+			}
+			return new string(buffer, 0, read);
+		}
+		case "territory_write": {
+			string path = Area.Resolve(arguments.Required("path"));
 			Directory.CreateDirectory(Path.GetDirectoryName(path)!);
 			await File.WriteAllTextAsync(path, arguments.Optional("text") ?? "", cancellation_token);
 			return true;
-		case "territory_delete":
+		}
+		case "territory_delete": {
+			string path = Area.Resolve(arguments.Required("path"));
 			File.Delete(path);
 			return true;
+		}
 		default:
 			throw DomainError.Missing();
 		}
@@ -141,13 +193,82 @@ public sealed class PythonToolProvider(MioConfiguration settings) : ToolProvider
 	}
 }
 
-/// <summary>网页抓取工具，读取指定 URL 的文本内容。</summary>
+/// <summary>网页抓取工具，限额流式读取指定 URL 的文本内容，防止超大页面撑爆上下文。</summary>
 public sealed class WebToolProvider(HttpClient client) : ToolProvider {
+	private const int DEFAULT_MAX_CHARS = 20_000;
+	private const int HARD_MAX_CHARS = 100_000;
+	private const int MAX_READ_BYTES = 512 * 1024;
+	private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(25);
 	public override string Name => "web_search";
 	public override IReadOnlyList<ToolDefinition> GetTools() {
-		return [Define("web_fetch", "读取网页内容", "url")];
+		return [Define("web_fetch", "读取网页文本内容（自动限额截断）", "url max_chars?")];
 	}
 	public override async Task<JsonNode?> InvokeAsync(string name, JsonObject arguments, CancellationToken cancellation_token) {
-		return await client.GetStringAsync(arguments.Required("url"), cancellation_token);
+		string raw_url = arguments.Required("url");
+		if (!Uri.TryCreate(raw_url, UriKind.Absolute, out Uri? uri) || uri.Scheme is not ("http" or "https")) {
+			throw DomainError.Invalid("仅支持 http 或 https 链接");
+		}
+		int max_chars = Math.Clamp(arguments.Number("max_chars") ?? DEFAULT_MAX_CHARS, 500, HARD_MAX_CHARS);
+		using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation_token);
+		timeout.CancelAfter(RequestTimeout);
+		using var request = new HttpRequestMessage(HttpMethod.Get, uri);
+		using HttpResponseMessage response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+		response.EnsureSuccessStatusCode();
+		string? media_type = response.Content.Headers.ContentType?.MediaType;
+		if (!IsTextualMediaType(media_type)) {
+			long? length = response.Content.Headers.ContentLength;
+			return $"不支持直接读取非文本内容（Content-Type: {media_type}，大小: {(length.HasValue ? length.Value + " 字节" : "未知")}）";
+		}
+		using Stream stream = await response.Content.ReadAsStreamAsync(timeout.Token);
+		using var buffer = new MemoryStream();
+		byte[] chunk = new byte[16 * 1024];
+		bool truncated_bytes = false;
+		while (true) {
+			int remaining = MAX_READ_BYTES - (int)buffer.Length;
+			int to_read = remaining > 0 ? Math.Min(chunk.Length, remaining) : 1;
+			int read = await stream.ReadAsync(chunk.AsMemory(0, to_read), timeout.Token);
+			if (read == 0) {
+				break;
+			}
+			if (remaining <= 0) {
+				truncated_bytes = true;
+				break;
+			}
+			buffer.Write(chunk, 0, read);
+		}
+		Encoding encoding = ResolveEncoding(response.Content.Headers.ContentType?.CharSet);
+		string text = encoding.GetString(buffer.GetBuffer(), 0, (int)buffer.Length);
+		bool truncated_chars = text.Length > max_chars;
+		if (truncated_chars) {
+			text = text[..max_chars];
+		}
+		if (truncated_bytes || truncated_chars) {
+			text += $"\n\n[网页内容已截断：仅返回前 {text.Length} 字符]";
+		}
+		return text;
+	}
+
+	private static bool IsTextualMediaType(string? media_type) {
+		if (string.IsNullOrWhiteSpace(media_type)) {
+			return true;
+		}
+		return media_type.StartsWith("text/", StringComparison.OrdinalIgnoreCase)
+			|| media_type.Equals("application/json", StringComparison.OrdinalIgnoreCase)
+			|| media_type.Equals("application/xml", StringComparison.OrdinalIgnoreCase)
+			|| media_type.Equals("application/xhtml+xml", StringComparison.OrdinalIgnoreCase)
+			|| media_type.Equals("application/javascript", StringComparison.OrdinalIgnoreCase)
+			|| media_type.Equals("application/x-javascript", StringComparison.OrdinalIgnoreCase)
+			|| media_type.EndsWith("+json", StringComparison.OrdinalIgnoreCase)
+			|| media_type.EndsWith("+xml", StringComparison.OrdinalIgnoreCase);
+	}
+
+	private static Encoding ResolveEncoding(string? charset) {
+		if (!string.IsNullOrWhiteSpace(charset)) {
+			try {
+				return Encoding.GetEncoding(charset.Trim('"'));
+			}
+			catch (ArgumentException) { }
+		}
+		return Encoding.UTF8;
 	}
 }

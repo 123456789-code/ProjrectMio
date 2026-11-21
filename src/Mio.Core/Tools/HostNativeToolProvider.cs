@@ -19,7 +19,7 @@ public abstract class ToolProvider : IToolProvider {
 		var required = new JsonArray();
 		foreach (string field in fields.Split(' ', StringSplitOptions.RemoveEmptyEntries)) {
 			string key = field.TrimEnd('?');
-			properties[key] = key == "recipient" ? JsonNode.Parse("""{"type":"object","properties":{"person_id":{"type":"string"},"conversation_id":{"type":"string"}}}""") : new JsonObject { ["type"] = key is "limit" or "priority" ? "integer" : "string" };
+			properties[key] = key == "recipient" ? JsonNode.Parse("""{"type":"object","properties":{"person_id":{"type":"string"},"conversation_id":{"type":"string"}}}""") : new JsonObject { ["type"] = key is "limit" or "priority" or "max_chars" ? "integer" : "string" };
 			if (field == key) {
 				required.Add(key);
 			}
@@ -29,7 +29,8 @@ public abstract class ToolProvider : IToolProvider {
 }
 
 /// <summary>宿主原生核心工具集，提供发消息、查联系人、翻历史、记忆事实、改人格、管兴趣点与提醒等能力。</summary>
-public sealed class HostNativeToolProvider(Database db, RuntimeConfig config, ContextBuilder builder, MioConfiguration settings, TimeZoneInfo zone, AuditService audit) : ToolProvider {
+public sealed class HostNativeToolProvider(Database db, ChatRepository chat, RuntimeConfig config, ContextBuilder builder, MioConfiguration settings, TimeZoneInfo zone, AuditService audit) : ToolProvider {
+	private const long MAX_INLINE_IMAGE_BYTES = 10 * 1024 * 1024;
 	public override string Name => "mio-core";
 	public override IReadOnlyList<ToolDefinition> GetTools() {
 		return [
@@ -40,7 +41,8 @@ public sealed class HostNativeToolProvider(Database db, RuntimeConfig config, Co
 			Define("persona_update", "修改人格：patch 替换 find，replace 重写全文", "mode find? body reason"), Define("thought_note", "更新短便签，空正文清除", "body"),
 			Define("poi_manage", "管理兴趣点：list、upsert、status、delete", "action poi_id? title? description? status? notes? priority?"),
 			Define("schedule_wake", "管理提醒：create、cancel、list", "action reminder_id? at? topic? purpose? target_person_id?"),
-			Define("quiet_until", "设置静音截止时间或 clear", "at"), Define("runtime_status", "查看当前运行状态"), Define("persona_reference_image", "查看角色设定图")
+			Define("quiet_until", "设置静音截止时间或 clear", "at"), Define("runtime_status", "查看当前运行状态"), Define("persona_reference_image", "查看角色设定图"),
+			Define("attachment_read", "读取当前隔离域内的聊天附件（图片直接返回图像，其他文件拷入领地返回路径）", "attachment_id")
 		];
 	}
 
@@ -75,7 +77,7 @@ public sealed class HostNativeToolProvider(Database db, RuntimeConfig config, Co
 		case "history_read":
 			bool search = name == "history_search";
 			string? conversation = search ? arguments.Optional("conversation_id") : arguments.Required("conversation_id");
-			string sql = "SELECT '[历史档案]' AS source,message_id,conversation_id,sender_person_id,sender_display_name,content_text,created_at FROM messages WHERE isolation_scope_id=$p0 AND ($p1 IS NULL OR conversation_id=$p1) AND ($p2 IS NULL OR sender_person_id=$p2) AND ($p3 IS NULL OR rowid<(SELECT rowid FROM messages WHERE message_id=$p3 AND conversation_id=$p1))";
+			string sql = "SELECT '[历史档案]' AS source,message_id,conversation_id,sender_person_id,sender_display_name,content_text,attachments_json,created_at FROM messages WHERE isolation_scope_id=$p0 AND ($p1 IS NULL OR conversation_id=$p1) AND ($p2 IS NULL OR sender_person_id=$p2) AND ($p3 IS NULL OR rowid<(SELECT rowid FROM messages WHERE message_id=$p3 AND conversation_id=$p1))";
 			string fts = search ? " AND (rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH $p5) OR instr(content_text,$p6)>0)" : "";
 			object?[] values = [turn.Scope, conversation, arguments.Optional("person_id"), arguments.Optional("before_message_id"), limit];
 			List<JsonObject> rows = session.Rows(sql + fts + " ORDER BY rowid DESC LIMIT $p4", search ? [.. values, "\"" + arguments.Required("query").Replace("\"", "\"\"") + "\"", query] : values);
@@ -153,9 +155,78 @@ public sealed class HostNativeToolProvider(Database db, RuntimeConfig config, Co
 				return null;
 			}
 			return new JsonObject { ["type"] = "image", ["mimeType"] = mime, ["data"] = Convert.ToBase64String(await File.ReadAllBytesAsync(path, cancellation_token)) };
+		case "attachment_read":
+			return await ReadAttachmentAsync(turn, session, arguments.Required("attachment_id"), cancellation_token);
 		default:
 			throw DomainError.Missing();
 		}
+	}
+
+	private async Task<JsonObject> ReadAttachmentAsync(TurnContext turn, SqlSession session, string attachment_id, CancellationToken cancellation_token) {
+		JsonObject file = session.One("SELECT a.*,c.isolation_scope_id FROM attachments a JOIN conversations c ON c.conversation_id=a.conversation_id WHERE a.attachment_id=$p0", attachment_id) ?? throw DomainError.Missing();
+		if (file.Required("isolation_scope_id") != turn.Scope) {
+			throw DomainError.Forbidden();
+		}
+		string? storage = file.Optional("storage_path");
+		if (storage is null) {
+			throw new DomainError(410, "BLOB_GONE", "附件原件已清理");
+		}
+		string blob = chat.BlobPath(storage);
+		if (!File.Exists(blob)) {
+			throw new DomainError(410, "BLOB_GONE", "附件原件不存在");
+		}
+		string kind = file.Required("kind");
+		string original_name = file.Required("original_name");
+		string mime_type = file.Required("mime_type");
+		long size_bytes = new FileInfo(blob).Length;
+		if (kind == "image" && size_bytes <= MAX_INLINE_IMAGE_BYTES) {
+			byte[] bytes = await File.ReadAllBytesAsync(blob, cancellation_token);
+			return new JsonObject {
+				["type"] = "image",
+				["mimeType"] = mime_type,
+				["data"] = Convert.ToBase64String(bytes),
+				["attachment_id"] = attachment_id,
+				["original_name"] = original_name,
+				["size_bytes"] = size_bytes
+			};
+		}
+		if (!string.IsNullOrWhiteSpace(settings.TerritoryRoot)) {
+			var area = new Territory(settings);
+			string safe_name = SanitizeFileName(original_name);
+			string prefix = attachment_id.Length >= 8 ? attachment_id[..8] : attachment_id;
+			string relative = Path.Combine("inbox", "attachments", $"{prefix}_{safe_name}");
+			string destination = area.Resolve(relative);
+			Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+			File.Copy(blob, destination, overwrite: true);
+			return new JsonObject {
+				["attachment_id"] = attachment_id,
+				["kind"] = kind,
+				["original_name"] = original_name,
+				["mime_type"] = mime_type,
+				["size_bytes"] = size_bytes,
+				["territory_path"] = relative.Replace('\\', '/'),
+				["full_path"] = destination
+			};
+		}
+		return new JsonObject {
+			["attachment_id"] = attachment_id,
+			["kind"] = kind,
+			["original_name"] = original_name,
+			["mime_type"] = mime_type,
+			["size_bytes"] = size_bytes,
+			["error"] = "未配置 TerritoryRoot，无法将非图片附件导出到领地"
+		};
+	}
+
+	private static string SanitizeFileName(string name) {
+		string base_name = Path.GetFileName(name);
+		if (string.IsNullOrWhiteSpace(base_name)) {
+			return "attachment";
+		}
+		char[] invalid = Path.GetInvalidFileNameChars();
+		string cleaned = new([.. base_name.Select(ch => invalid.Contains(ch) || ch is '/' or '\\' ? '_' : ch)]);
+		cleaned = cleaned.Trim().Trim('.');
+		return string.IsNullOrWhiteSpace(cleaned) ? "attachment" : cleaned;
 	}
 
 	private string Time(string value) {
