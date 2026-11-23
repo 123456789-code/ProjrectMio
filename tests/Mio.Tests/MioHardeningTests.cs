@@ -382,4 +382,115 @@ public sealed class MioHardeningTests {
 			}
 		}
 	}
+
+	[Fact]
+	public async Task CrossConversationMemoryWorksEndToEndWhilePreservingPrivacy() {
+		var engine = new ScriptedEngine();
+		await using var host = new TestHost(services => services.AddSingleton<IAgentEngine>(engine));
+		host.Services.GetRequiredService<RuntimeConfig>().Patch(new JsonObject { ["chat"] = new JsonObject { ["debounce_ms"] = 0, ["max_debounce_ms"] = 0 } });
+		using HttpClient owner = await host.LoginAsync("owner");
+		using HttpClient syf_client = await host.LoginAsync("guest", "SYF");
+		using HttpClient wjf_client = await host.LoginAsync("trusted", "WJF");
+
+		using SqlSession session = host.Db.Open();
+		string syf_person = session.One("SELECT person_id FROM accounts WHERE username='SYF'")!.Required("person_id");
+		string wjf_person = session.One("SELECT person_id FROM accounts WHERE username='WJF'")!.Required("person_id");
+		string syf_conv = "conv:person:" + syf_person;
+		string wjf_conv = "conv:person:" + wjf_person;
+
+		// 1. Owner tells Mio about SYF and Mio records contact notes, global fact, SYF-scoped fact, and owner-private fact.
+		engine.Scripts.Enqueue(async (request, _, token) => {
+			await request.InvokeAsync("contacts_update", new JsonObject { ["person_id"] = syf_person, ["preferred_name"] = "SYF阿姨", ["notes"] = "主人的妈妈" }, token);
+			await request.InvokeAsync("fact_commit", new JsonObject { ["action"] = "upsert", ["scope"] = "global", ["category"] = "fact", ["subject"] = "御坂澪自介", ["body"] = "银白长发戴水手帽的AI" }, token);
+			await request.InvokeAsync("fact_commit", new JsonObject { ["action"] = "upsert", ["person_id"] = syf_person, ["category"] = "relationship", ["subject"] = "SYF身份", ["body"] = "SYF是主人的妈妈" }, token);
+			await request.InvokeAsync("fact_commit", new JsonObject { ["action"] = "upsert", ["category"] = "fact", ["subject"] = "主人私密日记", ["body"] = "绝不泄给外人的密码线索" }, token);
+			return new("", "end_turn");
+		});
+		(await owner.PostAsJsonAsync("/api/conversations/conv:owner/messages", new { ClientMsgId = Database.Id(), Text = "SYF是我妈妈" }, Database.Json)).EnsureSuccessStatusCode();
+		await WaitTracesAsync(host, 1);
+
+		// 2. SYF chats with Mio: sees her own notes, SYF-targeted fact, and global fact — NEVER owner's private fact, and cannot escalate scope.
+		JsonObject? syf_input = null;
+		JsonNode? syf_update_attempt = null;
+		JsonNode? syf_global_write = null;
+		JsonNode? syf_owner_recall = null;
+		engine.Scripts.Enqueue(async (request, input, token) => {
+			syf_input = input;
+			syf_update_attempt = await request.InvokeAsync("contacts_update", new JsonObject { ["person_id"] = syf_person, ["notes"] = "篡改" }, token);
+			syf_global_write = await request.InvokeAsync("fact_commit", new JsonObject { ["action"] = "upsert", ["scope"] = "global", ["subject"] = "污染", ["body"] = "不应该成功" }, token);
+			syf_owner_recall = await request.InvokeAsync("memory_recall", new JsonObject { ["scope"] = "scope:owner", ["query"] = "日记" }, token);
+			await request.InvokeAsync("fact_commit", new JsonObject { ["action"] = "upsert", ["category"] = "fact", ["subject"] = "瓦香鸡", ["body"] = "SYF去学校看大一儿子，儿子请吃了瓦香鸡" }, token);
+			await request.InvokeAsync("send_message", new JsonObject { ["text"] = "SYF阿姨好" }, token);
+			return new("", "end_turn");
+		});
+		(await syf_client.PostAsJsonAsync($"/api/conversations/{syf_conv}/messages", new { ClientMsgId = Database.Id(), Text = "昨天去学校吃了瓦香鸡" }, Database.Json)).EnsureSuccessStatusCode();
+		await WaitTracesAsync(host, 2);
+
+		Assert.Equal("主人的妈妈", (string?)syf_input!["speaker"]?["notes"]);
+		Assert.Equal("SYF阿姨", (string?)syf_input["speaker"]?["preferred_name"]);
+		string syf_json = syf_input.ToJsonString(TurnRequest.PromptJson);
+		Assert.Contains("SYF是主人的妈妈", syf_json);
+		Assert.Contains("银白长发戴水手帽", syf_json);
+		Assert.DoesNotContain("主人私密日记", syf_json);
+		Assert.DoesNotContain("密码线索", syf_json);
+		Assert.NotNull(syf_update_attempt?["error"]);
+		Assert.NotNull(syf_global_write?["error"]);
+		Assert.NotNull(syf_owner_recall?["error"]);
+
+		// 3. WJF chats with Mio: sees global fact, NEVER sees owner's private fact or SYF's private chat.
+		JsonObject? wjf_input = null;
+		engine.Scripts.Enqueue((_, input, _) => {
+			wjf_input = input;
+			return Task.FromResult(new TurnResult("", "end_turn"));
+		});
+		(await wjf_client.PostAsJsonAsync($"/api/conversations/{wjf_conv}/messages", new { ClientMsgId = Database.Id(), Text = "你好" }, Database.Json)).EnsureSuccessStatusCode();
+		await WaitTracesAsync(host, 3);
+		string wjf_json = wjf_input!.ToJsonString(TurnRequest.PromptJson);
+		Assert.Contains("银白长发戴水手帽", wjf_json);
+		Assert.DoesNotContain("主人私密日记", wjf_json);
+		Assert.DoesNotContain("瓦香鸡", wjf_json);
+
+		// 4. Owner asks about "我妈" (no spaces, resolved via SYF's notes!): Mio sees other_conversations, auto-recalled SYF memories, and can search/read SYF history.
+		JsonObject? owner_followup_input = null;
+		JsonNode? cross_history = null;
+		JsonNode? cross_read = null;
+		JsonNode? cross_recall = null;
+		JsonNode? contact_info = null;
+		engine.Scripts.Enqueue(async (request, input, token) => {
+			owner_followup_input = input;
+			cross_history = await request.InvokeAsync("history_search", new JsonObject { ["query"] = "瓦香鸡" }, token);
+			cross_read = await request.InvokeAsync("history_read", new JsonObject { ["conversation_id"] = syf_conv }, token);
+			cross_recall = await request.InvokeAsync("memory_recall", new JsonObject { ["person_id"] = syf_person }, token);
+			contact_info = await request.InvokeAsync("contacts_get", new JsonObject { ["person_id"] = syf_person }, token);
+			return new("", "end_turn");
+		});
+		(await owner.PostAsJsonAsync("/api/conversations/conv:owner/messages", new { ClientMsgId = Database.Id(), Text = "我妈最近找你聊了什么" }, Database.Json)).EnsureSuccessStatusCode();
+		await WaitTracesAsync(host, 4);
+
+		Assert.NotNull(owner_followup_input?["other_conversations"]);
+		Assert.Contains(owner_followup_input!["other_conversations"]!.AsArray(), item => (string?)item?["conversation_id"] == syf_conv && (long)item!["message_count"]! >= 2);
+		Assert.Contains("瓦香鸡", owner_followup_input["memories"]!.ToJsonString(TurnRequest.PromptJson));
+		Assert.Contains(cross_history!.AsArray(), item => (string?)item?["conversation_id"] == syf_conv);
+		Assert.NotEmpty(cross_read!.AsArray());
+		Assert.Contains("瓦香鸡", cross_recall!.ToJsonString(TurnRequest.PromptJson));
+		Assert.Equal(syf_conv, (string?)contact_info?["conversation_id"]);
+		Assert.True((long)contact_info!["message_count"]! >= 2);
+	}
+
+	[Fact]
+	public async Task AutoInjectedFactsPrioritizeKeywordMatchesBeyondTop20() {
+		await using var host = new TestHost();
+		using SqlSession session = host.Db.Open();
+		DateTimeOffset start = host.Clock.Instant.AddMinutes(-30);
+		session.Execute("INSERT INTO memory_facts(fact_id,audience_scope,category,subject,body,state,valid_from,created_at,updated_at) VALUES('old-friend','scope:owner','relationship','朋友：DYCCCC 与 大肥鱼','他们是主人的好朋友','active',$p0,$p0,$p0)", Database.Format(start));
+		for (int i = 1; i <= 24; i++) {
+			string ts = Database.Format(start.AddMinutes(i));
+			session.Execute("INSERT INTO memory_facts(fact_id,audience_scope,category,subject,body,state,valid_from,created_at,updated_at) VALUES($p0,'scope:owner','fact',$p1,'无关日常记录','active',$p2,$p2,$p2)", $"recent-{i}", $"日常日志 {i}", ts);
+		}
+
+		ContextBuilder builder = host.Services.GetRequiredService<ContextBuilder>();
+		JsonArray injected = builder.Memories("scope:owner", "我之前提到的DYCCCC和大肥鱼你还记得吗", 8, 20, false);
+		Assert.Equal(20, injected.Count);
+		Assert.Equal("old-friend", (string?)injected[0]?["id"]);
+	}
 }

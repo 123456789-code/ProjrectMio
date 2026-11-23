@@ -324,11 +324,12 @@ E:\code\ProjrectMio\
 | 工具名 | 参数 | 说明 |
 | --- | --- | --- |
 | `send_message` | `text`, `recipient?: { person_id? \| conversation_id? }`, `channel_override?` | 立即发送一条独立消息；省略 `recipient` 回复当前场合；返回标准回执（含每条通道 `delivery_id` 与真实状态） |
-| `contacts_list` / `contacts_get` | `query?` / `person_id` | 查询已知人物、称呼、已绑定可用入口与当前通道在线状态 |
-| `history_search` | `query`, `conversation_id?`, `person_id?`, `limit?` | 自主检索 L0 原始对话档案（FTS5），返回带出处与 `[历史档案]` 标注 |
-| `history_read` | `conversation_id`, `before_message_id?`, `limit?` | 按时间顺序翻阅原始档案上下文 |
-| `memory_recall` | `query`, `limit?` | 主动按线索回想当前清晰度下可见的 L2/L3 记忆 |
-| `fact_commit` | `action: upsert\|supersede\|disable`, `fact_id?`, `category`, `subject`, `body`, `valid_until?` | 维护精确事实、偏好与约定 |
+| `contacts_list` / `contacts_get` | `query?` / `person_id` | 查询已知人物、称呼、备注、私聊活跃状态、已绑定可用入口与当前通道在线状态 |
+| `contacts_update` | `person_id`, `preferred_name?`, `notes?` | 更新人物称呼与跨会话关系备注（仅主人主线可用，更新后对应人物会话自动可见） |
+| `history_search` | `query`, `conversation_id?`, `person_id?`, `limit?` | 自主检索 L0 原始对话档案（FTS5；主人主线支持跨会话检索，非主人场合仅限当前隔离域） |
+| `history_read` | `conversation_id`, `before_message_id?`, `limit?` | 按时间顺序翻阅原始档案上下文（主人主线可翻阅其他会话，非主人场合仅限当前隔离域） |
+| `memory_recall` | `query?`, `limit?`, `person_id?`, `scope?` | 主动按线索回想当前清晰度下可见的 L2/L3 与公共记忆（主人主线支持跨会话检索） |
+| `fact_commit` | `action: upsert\|supersede\|disable`, `fact_id?`, `category`, `subject`, `body`, `valid_until?`, `scope?`, `person_id?` | 维护精确事实、偏好与约定（主人主线支持 `scope: global / person:<id>` 或 `person_id` 写入跨会话记忆） |
 | `persona_update` | `mode: patch\|replace`, `find?`, `body`, `reason` | 允许澪局部微调或大幅重写自己的人格，自动存档新版本 |
 | `thought_note` | `body` (空字符串清除) | 读写当前隔离域的短期便签 |
 | `poi_manage` | `action: list\|upsert\|status\|delete`, `poi_id?`, `title?`, `description?`, `status?`, `notes?` | 管理澪自己的兴趣点与探索进度 |

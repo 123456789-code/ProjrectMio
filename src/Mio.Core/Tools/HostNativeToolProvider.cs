@@ -35,9 +35,11 @@ public sealed class HostNativeToolProvider(Database db, ChatRepository chat, Run
 	public override IReadOnlyList<ToolDefinition> GetTools() {
 		return [
 			Define("send_message", "向当前会话或指定收件人发送消息", "text recipient? channel_override?"),
-			Define("contacts_list", "搜索人物及其可用通道", "query?"), Define("contacts_get", "读取人物与绑定信息", "person_id"),
-			Define("history_search", "检索历史档案", "query conversation_id? person_id? limit?"), Define("history_read", "按时间翻阅历史", "conversation_id before_message_id? limit?"),
-			Define("memory_recall", "回想当前场合的经历与事实", "query? limit?"), Define("fact_commit", "维护事实：upsert、supersede、disable", "action fact_id? category? subject? body? valid_until?"),
+			Define("contacts_list", "搜索人物、备注、可用通道与私聊活跃状态", "query?"), Define("contacts_get", "读取人物、备注、私聊活跃状态与绑定信息", "person_id"),
+			Define("contacts_update", "更新人物的称呼与跨会话关系备注（仅主人主线可用，更新后该人物所在会话立即可见）", "person_id preferred_name? notes?"),
+			Define("history_search", "检索历史档案（在主人主线中支持跨会话检索，非主人场合仅限当前隔离域）", "query conversation_id? person_id? limit?"), Define("history_read", "按时间翻阅历史（在主人主线中可翻阅其他会话，非主人场合仅限当前隔离域）", "conversation_id before_message_id? limit?"),
+			Define("memory_recall", "回想经历与事实（包含公共记忆；在主人主线中支持跨会话检索并可按 person_id 或 scope 筛选）", "query? limit? person_id? scope?"),
+			Define("fact_commit", "维护事实：upsert、supersede、disable；在主人主线中可用 scope（current/global/person:<id>）或 person_id 写入跨会话/人物专属记忆", "action fact_id? category? subject? body? valid_until? scope? person_id?"),
 			Define("persona_update", "修改人格：patch 替换 find，replace 重写全文", "mode find? body reason"), Define("thought_note", "更新短便签，空正文清除", "body"),
 			Define("poi_manage", "管理兴趣点：list、upsert、status、delete", "action poi_id? title? description? status? notes? priority?"),
 			Define("schedule_wake", "管理提醒：create、cancel、list", "action reminder_id? at? topic? purpose? target_person_id?"),
@@ -64,34 +66,72 @@ public sealed class HostNativeToolProvider(Database db, ChatRepository chat, Run
 		case "contacts_list":
 		case "contacts_get":
 			string? person = name == "contacts_get" ? arguments.Required("person_id") : null;
-			List<JsonObject> contacts = session.Rows("SELECT * FROM persons WHERE ($p0 IS NULL OR person_id=$p0) AND instr(display_name||' '||coalesce(preferred_name,''),$p1)>0", person, query);
+			List<JsonObject> contacts = session.Rows("SELECT * FROM persons WHERE ($p0 IS NULL OR person_id=$p0) AND instr(display_name||' '||coalesce(preferred_name,'')||' '||coalesce(notes,''),$p1)>0", person, query);
 			foreach (JsonObject contact in contacts) {
 				List<JsonObject> bindings = session.Rows("SELECT channel_type,channel_instance_id,external_user_id FROM channel_bindings WHERE person_id=$p0 AND active=1", contact["person_id"]);
 				foreach (JsonObject binding in bindings) {
 					binding["enabled"] = turn.Plugins.IsEnabled(binding.Required("channel_instance_id"));
 				}
 				contact["bindings"] = new JsonArray([.. bindings]);
+				JsonObject? conv = session.One("SELECT conversation_id,isolation_scope_id,last_message_at,(SELECT count(*) FROM messages m WHERE m.conversation_id=c.conversation_id AND m.sender_kind IN ('person','mio')) AS message_count FROM conversations c WHERE owner_person_id=$p0 AND kind IN ('private','owner_unified') ORDER BY kind='owner_unified' DESC LIMIT 1", contact["person_id"]);
+				if (conv is not null) {
+					contact["conversation_id"] = conv["conversation_id"]?.DeepClone();
+					contact["isolation_scope_id"] = conv["isolation_scope_id"]?.DeepClone();
+					contact["last_message_at"] = conv["last_message_at"]?.DeepClone();
+					contact["message_count"] = conv["message_count"]?.DeepClone();
+				}
 			}
 			return person is null ? new JsonArray([.. contacts]) : contacts.SingleOrDefault() ?? throw DomainError.Missing();
+		case "contacts_update": {
+			if (turn.Scope != "scope:owner") {
+				throw DomainError.Forbidden();
+			}
+			string target_person = arguments.Required("person_id");
+			bool has_preferred = arguments.TryGetPropertyValue("preferred_name", out JsonNode? preferred_node);
+			bool has_notes = arguments.TryGetPropertyValue("notes", out JsonNode? notes_node);
+			if (!has_preferred && !has_notes) {
+				throw DomainError.Invalid("至少需要提供 preferred_name 或 notes");
+			}
+			JsonObject updated = db.Write(writer => {
+				JsonObject existing = writer.One("SELECT * FROM persons WHERE person_id=$p0", target_person) ?? throw DomainError.Missing();
+				string? preferred = has_preferred ? preferred_node?.ToString() : existing.Optional("preferred_name");
+				string notes = has_notes ? notes_node?.ToString() ?? "" : existing.Optional("notes") ?? "";
+				return writer.One("UPDATE persons SET preferred_name=$p1,notes=$p2,updated_at=$p3 WHERE person_id=$p0 RETURNING *", target_person, preferred, notes, db.Now)!;
+			});
+			audit.RecordMio("contacts.update", "person", target_person, $"澪更新人物备注：{updated.Optional("display_name")}", arguments);
+			return updated;
+		}
 		case "history_search":
-		case "history_read":
+		case "history_read": {
 			bool search = name == "history_search";
+			bool is_owner_scope = turn.Scope == "scope:owner";
 			string? conversation = search ? arguments.Optional("conversation_id") : arguments.Required("conversation_id");
-			string sql = "SELECT '[历史档案]' AS source,message_id,conversation_id,sender_person_id,sender_display_name,content_text,attachments_json,created_at FROM messages WHERE isolation_scope_id=$p0 AND ($p1 IS NULL OR conversation_id=$p1) AND ($p2 IS NULL OR sender_person_id=$p2) AND ($p3 IS NULL OR rowid<(SELECT rowid FROM messages WHERE message_id=$p3 AND conversation_id=$p1))";
+			string? person_filter = arguments.Optional("person_id");
+			string scope_clause = is_owner_scope ? "1=1" : "isolation_scope_id=$p0";
+			string person_clause = is_owner_scope
+				? "($p2 IS NULL OR sender_person_id=$p2 OR conversation_id='conv:person:'||$p2)"
+				: "($p2 IS NULL OR sender_person_id=$p2)";
+			string sql = $"SELECT '[历史档案]' AS source,message_id,conversation_id,isolation_scope_id,sender_person_id,sender_display_name,content_text,attachments_json,created_at FROM messages WHERE {scope_clause} AND ($p1 IS NULL OR conversation_id=$p1) AND {person_clause} AND ($p3 IS NULL OR rowid<(SELECT rowid FROM messages WHERE message_id=$p3 AND conversation_id=$p1))";
 			string fts = search ? " AND (rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH $p5) OR instr(content_text,$p6)>0)" : "";
-			object?[] values = [turn.Scope, conversation, arguments.Optional("person_id"), arguments.Optional("before_message_id"), limit];
+			object?[] values = [turn.Scope, conversation, person_filter, arguments.Optional("before_message_id"), limit];
 			List<JsonObject> rows = session.Rows(sql + fts + " ORDER BY rowid DESC LIMIT $p4", search ? [.. values, "\"" + arguments.Required("query").Replace("\"", "\"\"") + "\"", query] : values);
 			rows.Reverse();
 			return new JsonArray([.. rows]);
-		case "memory_recall":
-			return builder.Memories(turn.Scope, query, limit, limit, true);
-		case "fact_commit":
-			JsonObject fact = db.Write(writer => CommitFact(db, writer, turn.Scope, arguments));
+		}
+		case "memory_recall": {
+			bool is_owner_scope = turn.Scope == "scope:owner";
+			string? filter_scope = ResolveRecallFilterScope(turn, session, arguments);
+			return builder.Memories(turn.Scope, query, limit, limit, true, is_owner_scope, filter_scope);
+		}
+		case "fact_commit": {
+			(string target_scope, string? subject_person_id) = ResolveFactScope(turn, session, arguments);
+			JsonObject fact = db.Write(writer => CommitFact(db, writer, target_scope, arguments, subject_person_id));
 			if (action is "disable" or "supersede") {
-				await turn.Engine.RotateScopeAsync(turn.Scope, cancellation_token);
+				await turn.Engine.RotateScopeAsync(target_scope == ContextBuilder.GLOBAL_SCOPE ? turn.Scope : target_scope, cancellation_token);
 			}
-			audit.RecordMio("memory.fact." + action, "fact", fact.Optional("fact_id"), $"澪更新精确事实：{fact.Optional("subject")}", new JsonObject { ["action"] = action, ["scope"] = turn.Scope, ["subject"] = fact.Optional("subject") });
+			audit.RecordMio("memory.fact." + action, "fact", fact.Optional("fact_id"), $"澪更新精确事实：{fact.Optional("subject")}", new JsonObject { ["action"] = action, ["scope"] = target_scope, ["subject"] = fact.Optional("subject"), ["subject_person_id"] = subject_person_id });
 			return fact;
+		}
 		case "persona_update":
 			JsonObject persona = db.Write(writer => {
 				JsonObject? previous = writer.One("SELECT * FROM persona_versions ORDER BY version DESC LIMIT 1");
@@ -239,7 +279,80 @@ public sealed class HostNativeToolProvider(Database db, ChatRepository chat, Run
 		return Database.Format(DateTimeOffset.Parse(value, CultureInfo.InvariantCulture));
 	}
 
-	internal static JsonObject CommitFact(Database db, SqlSession session, string scope, JsonObject args) {
+	private static string? ResolveRecallFilterScope(TurnContext turn, SqlSession session, JsonObject arguments) {
+		string? requested_scope = arguments.Optional("scope");
+		string? requested_person = arguments.Optional("person_id");
+		if (string.IsNullOrWhiteSpace(requested_scope) && string.IsNullOrWhiteSpace(requested_person)) {
+			return null;
+		}
+		bool is_owner = turn.Scope == "scope:owner";
+		if (!string.IsNullOrWhiteSpace(requested_person)) {
+			if (!is_owner) {
+				string expected = "scope:person:" + requested_person;
+				if (turn.Scope != expected) {
+					throw DomainError.Forbidden();
+				}
+				return turn.Scope;
+			}
+			bool owner_person = session.Count("SELECT count(*) FROM conversations WHERE conversation_id='conv:owner' AND owner_person_id=$p0", requested_person) > 0;
+			return owner_person ? "scope:owner" : "scope:person:" + requested_person;
+		}
+		string normalized = requested_scope!.Trim();
+		string resolved = normalized switch {
+			"current" => turn.Scope,
+			"global" or ContextBuilder.GLOBAL_SCOPE => ContextBuilder.GLOBAL_SCOPE,
+			"owner" => "scope:owner",
+			_ when normalized.StartsWith("person:", StringComparison.Ordinal) => "scope:" + normalized,
+			_ when normalized.StartsWith("scope:", StringComparison.Ordinal) => normalized,
+			_ => throw DomainError.Invalid("无效的检索作用域")
+		};
+		if (!is_owner && resolved != turn.Scope && resolved != ContextBuilder.GLOBAL_SCOPE) {
+			throw DomainError.Forbidden();
+		}
+		return resolved;
+	}
+
+	private static (string Scope, string? SubjectPersonId) ResolveFactScope(TurnContext turn, SqlSession session, JsonObject arguments) {
+		string? requested_scope = arguments.Optional("scope");
+		string? requested_person = arguments.Optional("person_id");
+		if (string.IsNullOrWhiteSpace(requested_scope) && string.IsNullOrWhiteSpace(requested_person)) {
+			return (turn.Scope, null);
+		}
+		if (turn.Scope != "scope:owner") {
+			if (string.IsNullOrWhiteSpace(requested_person) && requested_scope is "current" or null) {
+				return (turn.Scope, null);
+			}
+			throw DomainError.Forbidden();
+		}
+		if (!string.IsNullOrWhiteSpace(requested_person)) {
+			if (session.Count("SELECT count(*) FROM persons WHERE person_id=$p0", requested_person) == 0) {
+				throw DomainError.Missing();
+			}
+			bool owner_person = session.Count("SELECT count(*) FROM conversations WHERE conversation_id='conv:owner' AND owner_person_id=$p0", requested_person) > 0;
+			return (owner_person ? "scope:owner" : "scope:person:" + requested_person, requested_person);
+		}
+		string normalized = requested_scope!.Trim();
+		if (normalized is "current" or "owner" or "scope:owner") {
+			return ("scope:owner", null);
+		}
+		if (normalized is "global" or ContextBuilder.GLOBAL_SCOPE) {
+			return (ContextBuilder.GLOBAL_SCOPE, null);
+		}
+		if (normalized.StartsWith("person:", StringComparison.Ordinal) || normalized.StartsWith("scope:person:", StringComparison.Ordinal)) {
+			string pid = normalized.StartsWith("scope:person:", StringComparison.Ordinal) ? normalized[13..] : normalized[7..];
+			if (session.Count("SELECT count(*) FROM persons WHERE person_id=$p0", pid) == 0) {
+				throw DomainError.Missing();
+			}
+			bool owner_person = session.Count("SELECT count(*) FROM conversations WHERE conversation_id='conv:owner' AND owner_person_id=$p0", pid) > 0;
+			return (owner_person ? "scope:owner" : "scope:person:" + pid, pid);
+		}
+		if (normalized.StartsWith("scope:", StringComparison.Ordinal)) {
+			return (normalized, null);
+		}
+		throw DomainError.Invalid("无效的目标作用域");
+	}
+
+	internal static JsonObject CommitFact(Database db, SqlSession session, string scope, JsonObject args, string? subject_person_id = null) {
 		string action = args.Required("action");
 		string id = args.Optional("fact_id") ?? Database.Id();
 		JsonObject? previous = session.One("SELECT * FROM memory_facts WHERE fact_id=$p0 AND audience_scope=$p1", id, scope);
@@ -253,12 +366,13 @@ public sealed class HostNativeToolProvider(Database db, ChatRepository chat, Run
 		else if (action != "upsert") {
 			throw DomainError.Invalid("未知事实操作");
 		}
+		string? resolved_person = subject_person_id ?? previous?.Optional("subject_person_id");
 		return session.One("""
-			INSERT INTO memory_facts(fact_id,audience_scope,category,subject,body,state,valid_from,valid_until,created_at,updated_at,version,supersedes_fact_id)
-			VALUES($p0,$p1,$p2,$p3,$p4,'active',$p5,$p6,$p5,$p5,$p7,$p8)
-			ON CONFLICT(fact_id) DO UPDATE SET category=excluded.category,subject=excluded.subject,body=excluded.body,valid_until=excluded.valid_until,updated_at=excluded.updated_at,version=memory_facts.version+1
+			INSERT INTO memory_facts(fact_id,audience_scope,subject_person_id,category,subject,body,state,valid_from,valid_until,created_at,updated_at,version,supersedes_fact_id)
+			VALUES($p0,$p1,$p9,$p2,$p3,$p4,'active',$p5,$p6,$p5,$p5,$p7,$p8)
+			ON CONFLICT(fact_id) DO UPDATE SET subject_person_id=coalesce(excluded.subject_person_id,memory_facts.subject_person_id),category=excluded.category,subject=excluded.subject,body=excluded.body,valid_until=excluded.valid_until,updated_at=excluded.updated_at,version=memory_facts.version+1
 			WHERE memory_facts.audience_scope=excluded.audience_scope AND memory_facts.state='active' RETURNING *
-			""", id, scope, args.Optional("category") ?? previous?.Optional("category") ?? "fact", args.Optional("subject") ?? previous?.Required("subject") ?? throw DomainError.Invalid("缺少 subject"), args.Required("body"), db.Now, args.Optional("valid_until"), (int?)previous?["version"] + 1 ?? 1, action == "supersede" ? previous!["fact_id"] : null) ?? throw DomainError.Conflict("事实不可编辑");
+			""", id, scope, args.Optional("category") ?? previous?.Optional("category") ?? "fact", args.Optional("subject") ?? previous?.Required("subject") ?? throw DomainError.Invalid("缺少 subject"), args.Required("body"), db.Now, args.Optional("valid_until"), (int?)previous?["version"] + 1 ?? 1, action == "supersede" ? previous!["fact_id"] : null, resolved_person) ?? throw DomainError.Conflict("事实不可编辑");
 	}
 
 	private JsonNode? Poi(SqlSession session, JsonObject args) {
