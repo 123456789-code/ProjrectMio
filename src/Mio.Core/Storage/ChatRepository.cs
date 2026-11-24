@@ -63,13 +63,21 @@ public sealed class ChatRepository(Database db) {
 	public List<JsonObject> Conversations(string role, string? person_id, bool engine_ready) {
 		using SqlSession session = db.Open();
 		return session.Rows("""
-			SELECT conversation_id,kind,isolation_scope_id,title,channel_type,
-			(kind='owner_unified' AND $p0='owner' OR kind='private' AND $p0 IN ('root','trusted','guest') AND owner_person_id=$p1 AND $p1 IS NOT NULL) AS can_send,
-			$p2 AS mio_state,last_message_at,
+			SELECT c.conversation_id,c.kind,c.isolation_scope_id,
+			CASE
+				WHEN c.kind='private' AND $p0 IN ('owner','root') AND ($p1 IS NULL OR c.owner_person_id IS NULL OR c.owner_person_id!=$p1) AND p.display_name IS NOT NULL AND trim(p.display_name)!=''
+				THEN p.display_name || ' · 私聊'
+				ELSE c.title
+			END AS title,
+			c.channel_type,
+			(c.kind='owner_unified' AND $p0='owner' OR c.kind='private' AND $p0 IN ('root','trusted','guest') AND c.owner_person_id=$p1 AND $p1 IS NOT NULL) AS can_send,
+			$p2 AS mio_state,c.last_message_at,
 			(SELECT content_text FROM messages m WHERE m.conversation_id=c.conversation_id ORDER BY created_at DESC,rowid DESC LIMIT 1) AS last_message_preview,
 			(SELECT count(*) FROM deliveries d WHERE d.conversation_id=c.conversation_id AND status='queued') AS pending_delivery_count
-			FROM conversations c WHERE
-			""" + VISIBLE + " ORDER BY (kind='private' AND owner_person_id=$p1 AND $p0='root') DESC,(kind='owner_unified') DESC,last_message_at DESC", role, person_id, engine_ready ? "idle" : "offline");
+			FROM conversations c
+			LEFT JOIN persons p ON p.person_id=c.owner_person_id
+			WHERE
+			""" + VISIBLE + " ORDER BY (c.kind='private' AND c.owner_person_id=$p1 AND $p0='root') DESC,(c.kind='owner_unified') DESC,c.last_message_at DESC", role, person_id, engine_ready ? "idle" : "offline");
 	}
 
 	private static JsonObject AttachmentView(JsonObject row) {

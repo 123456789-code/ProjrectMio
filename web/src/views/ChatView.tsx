@@ -17,7 +17,9 @@ import {
   Clock,
   Loader2,
   ChevronUp,
+  ChevronDown,
   MessageSquare,
+  Users,
 } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
 import { mioSocket } from '../lib/ws';
@@ -66,6 +68,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [conversations, setConversations] = useState<ConversationItem[]>([]);
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [showEmptyArchives, setShowEmptyArchives] = useState(false);
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
@@ -442,6 +445,88 @@ export const ChatView: React.FC<ChatViewProps> = ({
     activeConv.can_send &&
     (mioState === 'thinking' || mioState === 'tool_running' || mioState === 'waiting_approval');
 
+  const { primaryConvs, activeArchives, emptyArchives } = useMemo(() => {
+    const primary: ConversationItem[] = [];
+    const activeArc: ConversationItem[] = [];
+    const emptyArc: ConversationItem[] = [];
+    for (const c of conversations) {
+      if (c.kind === 'owner_unified' || c.can_send) {
+        primary.push(c);
+      } else if (c.last_message_at || c.last_message_preview) {
+        activeArc.push(c);
+      } else {
+        emptyArc.push(c);
+      }
+    }
+    return { primaryConvs: primary, activeArchives: activeArc, emptyArchives: emptyArc };
+  }, [conversations]);
+
+  const formatConvTitle = (conv: ConversationItem) => {
+    if (conv.kind === 'group' && /^\d+$/.test(conv.title.trim())) {
+      return `${channelLabel(conv.channel_type)} 群 · ${conv.title.trim()}`;
+    }
+    return conv.title;
+  };
+
+  const renderConvItem = (conv: ConversationItem) => {
+    const active = conv.conversation_id === activeConvId;
+    const isUnified = conv.kind === 'owner_unified';
+    const isGroup = conv.kind === 'group';
+    return (
+      <button
+        key={conv.conversation_id}
+        type="button"
+        onClick={() => {
+          setActiveConvId(conv.conversation_id);
+          setDrawerOpen(false);
+        }}
+        className={`group flex w-full cursor-pointer items-start gap-2.5 rounded-2xl p-2.5 text-left transition ${
+          active
+            ? 'bg-gradient-to-r from-blue-600/12 to-sky-400/10 ring-1 ring-blue-300/70'
+            : 'hover:bg-white/80'
+        }`}
+      >
+        {isUnified ? (
+          <img
+            src="./assets/mio-avatar.jpg"
+            alt="御坂澪"
+            className="h-9 w-9 shrink-0 rounded-xl object-cover ring-1 ring-blue-200/70"
+          />
+        ) : (
+          <div
+            className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
+              isGroup ? 'bg-indigo-100/80 text-indigo-700' : 'bg-blue-100/80 text-blue-700'
+            }`}
+          >
+            {isGroup ? <Users className="h-4 w-4" /> : <MessageSquare className="h-4 w-4" />}
+          </div>
+        )}
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center justify-between gap-1">
+            <span className="truncate text-xs font-bold text-blue-950">{formatConvTitle(conv)}</span>
+            <span className="shrink-0 text-[10px] text-slate-400 tabular-nums">
+              {conv.last_message_at ? formatTime(conv.last_message_at) : ''}
+            </span>
+          </div>
+          <div className="mt-0.5 flex items-center gap-1.5">
+            <span className="rounded bg-blue-50 px-1.5 py-0.5 text-[10px] font-medium text-blue-700">
+              {channelLabel(conv.channel_type)}
+            </span>
+            {!conv.can_send && (
+              <span className="inline-flex items-center gap-0.5 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500">
+                <Lock className="h-2.5 w-2.5" />
+                只读
+              </span>
+            )}
+          </div>
+          {conv.last_message_preview && (
+            <p className="mt-1 truncate text-[11px] text-slate-500">{conv.last_message_preview}</p>
+          )}
+        </div>
+      </button>
+    );
+  };
+
   const convSidebar = (
     <div className="flex h-full flex-col bg-white/65 backdrop-blur-xl">
       <div className="flex items-center justify-between border-b border-blue-100/80 px-4 py-3.5">
@@ -451,59 +536,36 @@ export const ChatView: React.FC<ChatViewProps> = ({
         </span>
       </div>
       <div className="flex-1 space-y-1 overflow-y-auto p-2.5">
-        {conversations.map((conv) => {
-          const active = conv.conversation_id === activeConvId;
-          const isUnified = conv.kind === 'owner_unified';
-          return (
+        {primaryConvs.map(renderConvItem)}
+
+        {activeArchives.length > 0 && (
+          <div className="pt-2">
+            <div className="mb-1 px-2 text-[10px] font-bold tracking-wider text-slate-400 uppercase">
+              其他会话归档 ({activeArchives.length})
+            </div>
+            <div className="space-y-1">{activeArchives.map(renderConvItem)}</div>
+          </div>
+        )}
+
+        {emptyArchives.length > 0 && (
+          <div className="pt-2">
             <button
-              key={conv.conversation_id}
               type="button"
-              onClick={() => {
-                setActiveConvId(conv.conversation_id);
-                setDrawerOpen(false);
-              }}
-              className={`group flex w-full cursor-pointer items-start gap-2.5 rounded-2xl p-2.5 text-left transition ${
-                active
-                  ? 'bg-gradient-to-r from-blue-600/12 to-sky-400/10 ring-1 ring-blue-300/70'
-                  : 'hover:bg-white/80'
-              }`}
+              onClick={() => setShowEmptyArchives((v) => !v)}
+              className="flex w-full cursor-pointer items-center justify-between rounded-xl px-2.5 py-1.5 text-[11px] font-semibold text-slate-400 transition hover:bg-blue-50/70 hover:text-blue-700"
             >
-              {isUnified ? (
-                <img
-                  src="./assets/mio-avatar.jpg"
-                  alt="御坂澪"
-                  className="h-9 w-9 shrink-0 rounded-xl object-cover ring-1 ring-blue-200/70"
-                />
+              <span>暂无消息的归档 ({emptyArchives.length})</span>
+              {showEmptyArchives ? (
+                <ChevronUp className="h-3.5 w-3.5" />
               ) : (
-                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-blue-100/80 text-blue-700">
-                  <MessageSquare className="h-4 w-4" />
-                </div>
+                <ChevronDown className="h-3.5 w-3.5" />
               )}
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center justify-between gap-1">
-                  <span className="truncate text-xs font-bold text-blue-950">{conv.title}</span>
-                  <span className="shrink-0 text-[10px] text-slate-400 tabular-nums">
-                    {conv.last_message_at ? formatTime(conv.last_message_at) : ''}
-                  </span>
-                </div>
-                <div className="mt-0.5 flex items-center gap-1.5">
-                  <span className="rounded bg-blue-50 px-1.5 py-0.5 text-[10px] font-medium text-blue-700">
-                    {channelLabel(conv.channel_type)}
-                  </span>
-                  {!conv.can_send && (
-                    <span className="inline-flex items-center gap-0.5 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500">
-                      <Lock className="h-2.5 w-2.5" />
-                      只读
-                    </span>
-                  )}
-                </div>
-                {conv.last_message_preview && (
-                  <p className="mt-1 truncate text-[11px] text-slate-500">{conv.last_message_preview}</p>
-                )}
-              </div>
             </button>
-          );
-        })}
+            {showEmptyArchives && (
+              <div className="mt-1 space-y-1 opacity-80">{emptyArchives.map(renderConvItem)}</div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -557,7 +619,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <h2 className="truncate text-sm font-bold text-blue-950">
-                  {activeConv?.title || '御坂澪'}
+                  {activeConv ? formatConvTitle(activeConv) : '御坂澪'}
                 </h2>
                 {activeConv && (
                   <span className="rounded-full bg-blue-100/80 px-2 py-0.5 text-[10px] font-semibold text-blue-700">
