@@ -85,12 +85,15 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [replyTo, setReplyTo] = useState<ChatMessage | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [lightbox, setLightbox] = useState<{ src: string; alt?: string } | null>(null);
+  const [showScrollDown, setShowScrollDown] = useState(false);
 
   const listRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const composingRef = useRef(false);
   const activeConvRef = useRef<string | null>(null);
+  const stickToBottomRef = useRef(true);
+  const prependingRef = useRef(false);
 
   useEffect(() => {
     activeConvRef.current = activeConvId;
@@ -117,21 +120,27 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
   const scrollToBottom = useCallback((smooth = false) => {
     requestAnimationFrame(() => {
-      const el = listRef.current;
-      if (!el) return;
-      el.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
+      requestAnimationFrame(() => {
+        const el = listRef.current;
+        if (!el) return;
+        el.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
+      });
     });
   }, []);
 
-  const isNearBottom = () => {
+  const handleListScroll = useCallback(() => {
     const el = listRef.current;
-    if (!el) return true;
-    return el.scrollHeight - el.scrollTop - el.clientHeight < 140;
-  };
+    if (!el) return;
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    stickToBottomRef.current = dist <= 80;
+    setShowScrollDown(dist > 220);
+  }, []);
 
   const loadMessages = useCallback(
     async (convId: string, q?: string) => {
       setLoadingMsgs(true);
+      stickToBottomRef.current = true;
+      setShowScrollDown(false);
       try {
         const page = await api.messages(convId, { limit: 50, q: q || undefined });
         setMessages(page.items || []);
@@ -151,6 +160,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     if (!activeConvId || !nextCursor || loadingMore) return;
     const el = listRef.current;
     const prevHeight = el?.scrollHeight || 0;
+    prependingRef.current = true;
     setLoadingMore(true);
     try {
       const page = await api.messages(activeConvId, {
@@ -169,8 +179,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
         if (el) {
           el.scrollTop = el.scrollHeight - prevHeight;
         }
+        prependingRef.current = false;
       });
     } catch (err) {
+      prependingRef.current = false;
       toast.push(err instanceof ApiError ? err.message : '加载更早消息失败', 'error');
     } finally {
       setLoadingMore(false);
@@ -208,7 +220,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
         );
 
         if (convId === activeConvRef.current) {
-          const stick = isNearBottom();
           setMessages((prev) => {
             // 替换相同 client_msg_id 的本地乐观消息，或去重 message_id
             const idx = prev.findIndex(
@@ -223,7 +234,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
             }
             return [...prev, msg];
           });
-          if (stick) scrollToBottom(true);
         }
       } else if (env.event === 'message.updated') {
         const convId = String(env.data.conversation_id || '');
@@ -352,7 +362,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
       }
       return [...prev, optimistic];
     });
-    scrollToBottom(true);
 
     try {
       const res = await api.sendMessage(convId, {
@@ -444,6 +453,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
     activeConv &&
     activeConv.can_send &&
     (mioState === 'thinking' || mioState === 'tool_running' || mioState === 'waiting_approval');
+
+  // 消息更新、思考气泡或未发送提示变化时：仅当用户本就在最下端才平滑贴底对齐新消息
+  useEffect(() => {
+    if (loadingMsgs || prependingRef.current) return;
+    if (stickToBottomRef.current) {
+      scrollToBottom(true);
+    }
+  }, [messages, showMioThinking, unsentEvent, loadingMsgs, scrollToBottom]);
 
   const { primaryConvs, activeArchives, emptyArchives } = useMemo(() => {
     const primary: ConversationItem[] = [];
@@ -680,7 +697,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
         </div>
 
         {/* 消息流容器 */}
-        <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto px-3 py-4 sm:px-6">
+        <div
+          ref={listRef}
+          onScroll={handleListScroll}
+          className="relative min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-3 py-4 sm:px-6"
+        >
           <div className="mx-auto flex max-w-3xl flex-col gap-3.5">
             {hasMore && (
               <div className="flex justify-center pb-1">
@@ -945,20 +966,40 @@ export const ChatView: React.FC<ChatViewProps> = ({
           </div>
         </div>
 
+        {/* 回到底部悬浮按钮（向上翻看历史时显示） */}
+        {showScrollDown && (
+          <div className="pointer-events-none flex justify-center pb-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                stickToBottomRef.current = true;
+                setShowScrollDown(false);
+                scrollToBottom(true);
+              }}
+              className="pointer-events-auto animate-mio-pop inline-flex cursor-pointer items-center gap-1 rounded-full border border-blue-200 bg-white/95 px-3 py-1 text-[11px] font-semibold text-blue-700 shadow-md backdrop-blur hover:bg-blue-50"
+            >
+              <ChevronDown className="h-3.5 w-3.5" />
+              回到最新消息
+            </button>
+          </div>
+        )}
+
         {/* Owner 未发送内心独白微胶囊 */}
         {isOwner && unsentEvent && unsentEvent.conversation_id === activeConvId && (
-          <div className="mx-auto w-full max-w-3xl px-3 pb-1.5 sm:px-6">
-            <div className="animate-mio-pop flex items-center justify-between gap-2 rounded-2xl border border-indigo-200/80 bg-indigo-50/85 px-3.5 py-2 text-xs text-indigo-900">
-              <div className="min-w-0 flex-1">
-                <span className="font-semibold text-indigo-700">未发出的想法：</span>
-                <span className="ml-1 truncate opacity-85">{unsentEvent.preview || unsentEvent.text}</span>
+          <div className="mx-auto w-full max-w-3xl shrink-0 px-3 pb-1.5 sm:px-6">
+            <div className="animate-mio-pop flex items-start justify-between gap-3 overflow-hidden rounded-2xl border border-indigo-200/80 bg-indigo-50/90 px-3.5 py-2.5 text-xs text-indigo-900 shadow-xs">
+              <div className="min-w-0 flex-1 overflow-hidden">
+                <div className="font-semibold text-indigo-700">未发出的想法</div>
+                <p className="mt-0.5 line-clamp-2 break-words text-[11px] leading-relaxed text-indigo-950/80">
+                  {unsentEvent.preview || unsentEvent.text}
+                </p>
               </div>
-              <div className="flex shrink-0 items-center gap-1.5">
+              <div className="flex shrink-0 items-center gap-1.5 pt-0.5">
                 {unsentEvent.trace_id && (
                   <button
                     type="button"
                     onClick={() => onInspectTrace(unsentEvent.trace_id)}
-                    className="cursor-pointer rounded-lg bg-white px-2 py-0.5 text-[11px] font-semibold text-indigo-700 ring-1 ring-indigo-200 hover:bg-indigo-100"
+                    className="cursor-pointer rounded-lg bg-white px-2.5 py-1 text-[11px] font-semibold text-indigo-700 ring-1 ring-indigo-200 transition hover:bg-indigo-100"
                   >
                     透视
                   </button>
@@ -966,7 +1007,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 <button
                   type="button"
                   onClick={onDismissUnsent}
-                  className="cursor-pointer rounded p-0.5 text-indigo-400 hover:text-indigo-700"
+                  className="cursor-pointer rounded-lg p-1 text-indigo-400 transition hover:bg-indigo-100/70 hover:text-indigo-700"
+                  aria-label="关闭提示"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
