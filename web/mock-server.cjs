@@ -654,7 +654,25 @@ const server = http.createServer(async (req, res) => {
 	if (!p.startsWith('/api/')) {
 		const candidate = path.join(DIST_DIR, p === '/' ? 'index.html' : p.slice(1));
 		if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-			res.writeHead(200);
+			const ext = path.extname(candidate).toLowerCase();
+			const mimeMap = {
+				'.html': 'text/html; charset=utf-8',
+				'.js': 'application/javascript; charset=utf-8',
+				'.mjs': 'application/javascript; charset=utf-8',
+				'.css': 'text/css; charset=utf-8',
+				'.json': 'application/json; charset=utf-8',
+				'.svg': 'image/svg+xml',
+				'.png': 'image/png',
+				'.jpg': 'image/jpeg',
+				'.jpeg': 'image/jpeg',
+				'.webp': 'image/webp',
+				'.gif': 'image/gif',
+				'.woff': 'font/woff',
+				'.woff2': 'font/woff2',
+				'.ttf': 'font/ttf',
+				'.ico': 'image/x-icon'
+			};
+			res.writeHead(200, { 'Content-Type': mimeMap[ext] || 'application/octet-stream' });
 			fs.createReadStream(candidate).pipe(res);
 			return;
 		}
@@ -944,6 +962,23 @@ const server = http.createServer(async (req, res) => {
 		if (method === 'GET' && p === '/api/logs') {
 			if (!requireRole(res, user, ['root', 'owner'])) return;
 			return sendJson(res, 200, { source: 'host', lines: [`${nowIso()} [INFO] ProjectMio Mock Host started on :${PORT}`, `${nowIso()} [INFO] Loaded plugins: qq-main (optional)`] });
+		}
+		if (method === 'GET' && p === '/api/audit-logs') {
+			if (!requireRole(res, user, ['root', 'owner'])) return;
+			return sendJson(res, 200, {
+				items: [
+					{ audit_id: 'aud-1', actor_username: user.username, actor_role: user.role, action: 'auth.login', summary: `账号 ${user.username} 登录 WebUI`, created_at: nowIso() },
+					{ audit_id: 'aud-2', actor_username: 'mio', actor_role: 'system', action: 'memory.consolidate', summary: '完成 1 轮情景记忆整理', created_at: nowIso() }
+				]
+			});
+		}
+		if (method === 'GET' && p === '/api/deliveries') {
+			if (!requireRole(res, user, ['root', 'owner'])) return;
+			return sendJson(res, 200, {
+				items: [
+					{ delivery_id: 'del-mock-1', message_id: 'msg-0001', conversation_id: 'conv:owner', channel_type: 'qq', status: 'accepted', meaning: 'QQ 平台已接受发送', updated_at: nowIso() }
+				]
+			});
 		}
 
 		// ---- Root Admin ----
