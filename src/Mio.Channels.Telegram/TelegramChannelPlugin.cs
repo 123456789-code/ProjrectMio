@@ -56,7 +56,11 @@ public sealed class TelegramChannelPlugin : IChannelPlugin, IToolProvider {
 	}
 
 	private static string? Field(JsonObject? node, string key) {
-		return node?.FirstOrDefault(pair => pair.Key.Equals(key, StringComparison.OrdinalIgnoreCase)).Value?.ToString();
+		return node?[key]?.ToString();
+	}
+
+	private static string SanitizeError(string message, string? bot_token) {
+		return string.IsNullOrEmpty(bot_token) ? message : message.Replace(bot_token, "***", StringComparison.Ordinal);
 	}
 
 	private static string? ResolveToken(JsonObject settings) {
@@ -115,11 +119,13 @@ public sealed class TelegramChannelPlugin : IChannelPlugin, IToolProvider {
 				SessionCancel = loop_cancel;
 			}
 			BotSession? session = null;
+			string? active_token = null;
 			try {
-				JsonObject settings = context.Settings.FirstOrDefault(pair => pair.Key.Equals("Telegram", StringComparison.OrdinalIgnoreCase)).Value?.AsObject()
+				JsonObject settings = context.Settings["Telegram"]?.AsObject()
 					?? throw new InvalidDataException("缺少 Channels.Telegram 配置节");
 				string bot_token = ResolveToken(settings)
 					?? throw new InvalidDataException("未找到 Telegram Bot Token（请配置环境变量或 TokenFile）");
+				active_token = bot_token;
 				string api_base = Field(settings, "ApiBaseUrl") is { Length: > 0 } custom ? custom : "https://api.telegram.org";
 				string? proxy_url = Field(settings, "ProxyUrl");
 				int poll_timeout = int.TryParse(Field(settings, "PollTimeoutSeconds"), out int pt) ? Math.Clamp(pt, 5, 50) : 25;
@@ -146,11 +152,16 @@ public sealed class TelegramChannelPlugin : IChannelPlugin, IToolProvider {
 							if (item is not JsonObject update) {
 								continue;
 							}
+							if (update["message"] is JsonObject message) {
+								try {
+									HandleInbound(context, message);
+								}
+								catch {
+									// Isolate per-message inbound failure so subsequent updates and polling continue.
+								}
+							}
 							if (update["update_id"]?.GetValue<long>() is long uid && uid >= offset) {
 								offset = uid + 1;
-							}
-							if (update["message"] is JsonObject message) {
-								HandleInbound(context, message);
 							}
 						}
 					}
@@ -159,8 +170,12 @@ public sealed class TelegramChannelPlugin : IChannelPlugin, IToolProvider {
 			catch (OperationCanceledException) when (token.IsCancellationRequested) {
 				break;
 			}
+			catch (OperationCanceledException) when (loop_cancel.IsCancellationRequested) {
+				backoff = 2;
+				continue;
+			}
 			catch (Exception error) {
-				Status = new("reconnecting", $"等待重连（{backoff}s 后）", last_error: error.Message);
+				Status = new("reconnecting", $"等待重连（{backoff}s 后）", last_error: SanitizeError(error.Message, active_token));
 			}
 			finally {
 				ActiveSession = null;
@@ -200,7 +215,7 @@ public sealed class TelegramChannelPlugin : IChannelPlugin, IToolProvider {
 		using SqlSession sql = context.Database.Open();
 		JsonObject? conversation = chat_type switch {
 			"private" => sql.One(
-				"SELECT c.conversation_id FROM channel_bindings b JOIN conversations c ON c.owner_person_id=b.person_id WHERE b.channel_type=$p0 AND b.channel_instance_id=$p1 AND b.external_user_id=$p2 AND b.active=1 AND c.kind IN ('private','owner_unified') ORDER BY c.kind='owner_unified' DESC LIMIT 1",
+				"SELECT c.conversation_id FROM channel_bindings b JOIN conversations c ON c.owner_person_id=b.person_id WHERE b.channel_type=$p0 AND b.channel_instance_id IN ($p1,'default') AND b.external_user_id=$p2 AND b.active=1 AND c.kind IN ('private','owner_unified') ORDER BY (b.channel_instance_id=$p1) DESC, c.kind='owner_unified' DESC LIMIT 1",
 				ChannelType, ChannelId, user_id),
 			"group" or "supergroup" => sql.One(
 				"SELECT conversation_id FROM conversations WHERE kind='group' AND channel_type=$p0 AND external_conversation_id=$p1",
@@ -332,7 +347,7 @@ public sealed class TelegramChannelPlugin : IChannelPlugin, IToolProvider {
 			}
 			return last_id is null ? new("uncertain", null, "Telegram 未返回消息编号", null) : new("accepted", last_id, "Telegram 已接收", null);
 		}
-		catch (Exception error) when (error is OperationCanceledException or HttpRequestException or IOException) {
+		catch (Exception error) when (error is OperationCanceledException or HttpRequestException or IOException or ObjectDisposedException) {
 			return new("uncertain", null, "未收到 Telegram 确认", error.Message);
 		}
 		catch (Exception error) {

@@ -31,7 +31,7 @@ public sealed class ChatRepository(Database db) {
 				return seen.Deserialize<Message>(Database.Json)!;
 			}
 			JsonObject conversation = session.One("SELECT isolation_scope_id FROM conversations WHERE conversation_id=$p0", conversation_id) ?? throw DomainError.Missing();
-			JsonObject? binding = session.One("SELECT person_id FROM channel_bindings WHERE channel_type=$p0 AND channel_instance_id=$p1 AND external_user_id=$p2 AND active=1", channel_type, channel_instance_id, external_user_id);
+			JsonObject? binding = session.One("SELECT person_id FROM channel_bindings WHERE channel_type=$p0 AND channel_instance_id IN ($p1,'default') AND external_user_id=$p2 AND active=1 ORDER BY (channel_instance_id=$p1) DESC LIMIT 1", channel_type, channel_instance_id, external_user_id);
 			string now = db.Now;
 			var message = new Message {
 				MessageId = Database.Id(),

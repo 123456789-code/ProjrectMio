@@ -11,6 +11,7 @@ using Mio.Core;
 using Mio.Core.Chat;
 using Mio.Core.Domain;
 using Mio.Core.Engine;
+using Mio.Core.Memory;
 using Mio.Core.Plugins;
 using Mio.Core.Storage;
 using Mio.Core.Tools;
@@ -492,5 +493,62 @@ public sealed class MioHardeningTests {
 		JsonArray injected = builder.Memories("scope:owner", "我之前提到的DYCCCC和大肥鱼你还记得吗", 8, 20, false);
 		Assert.Equal(20, injected.Count);
 		Assert.Equal("old-friend", (string?)injected[0]?["id"]);
+	}
+
+	[Fact]
+	public async Task ConsolidatorIsolatesBadScopeAndImmediateWritePreventsBusyDeadlock() {
+		var engine = new ScriptedEngine();
+		await using var host = new TestHost(services => services.AddSingleton<IAgentEngine>(engine));
+		string owner_person = host.CreateAccount("owner").Required("person_id");
+		using SqlSession session = host.Db.Open();
+		string guest_person = host.CreateAccount("guest", "badscope").Required("person_id");
+		string guest_conv = "conv:person:" + guest_person;
+		string guest_scope = "scope:person:" + guest_person;
+		string early = Database.Format(host.Clock.Instant.AddMinutes(-20));
+		string later = Database.Format(host.Clock.Instant.AddMinutes(-15));
+		string bad_msg = Database.Id();
+		string good_msg = Database.Id();
+		session.Execute("INSERT INTO messages(message_id,conversation_id,isolation_scope_id,sender_kind,sender_person_id,sender_display_name,source_channel,content_text,status,created_at) VALUES($p0,$p1,$p2,'person',$p3,'bad','web','corrupt trigger','sent',$p4)", bad_msg, guest_conv, guest_scope, guest_person, early);
+		session.Execute("INSERT INTO messages(message_id,conversation_id,isolation_scope_id,sender_kind,sender_person_id,sender_display_name,source_channel,content_text,status,created_at) VALUES($p0,'conv:owner','scope:owner','person',$p1,'Wang','web','今天学会了游泳','sent',$p2)", good_msg, owner_person, later);
+
+		// First scope returns broken non-JSON; second scope (owner) returns valid JSON with null keywords and prose wrapper.
+		engine.Scripts.Enqueue((_, _, _) => Task.FromResult(new TurnResult("not valid json at all", "end_turn")));
+		engine.Scripts.Enqueue((_, _, _) => Task.FromResult(new TurnResult($$"""
+			好的，整理结果如下：
+			```json
+			{
+			  "episodes": [{
+			    "title": "学会游泳",
+			    "vivid_text": "主人今天学会了游泳",
+			    "hazy_text": "主人学会了游泳",
+			    "faint_text": "和游泳有关",
+			    "importance": 0.7,
+			    "keywords": null,
+			    "occurred_at": "{{later}}",
+			    "source_message_ids": ["{{good_msg}}"]
+			  }],
+			  "reinforcements": [],
+			  "fact_updates": []
+			}
+			```
+			""", "end_turn")));
+
+		MemoryConsolidator consolidator = host.Services.GetRequiredService<MemoryConsolidator>();
+		ConsolidationResult res = await consolidator.ConsolidateNowAsync(force: false, CancellationToken.None);
+		Assert.True(res.Triggered);
+		Assert.Equal(1, res.ProcessedMessages);
+		Assert.Equal(1, session.Count("SELECT count(*) FROM memory_episodes WHERE audience_scope='scope:owner' AND title='学会游泳'"));
+
+		// Verify concurrent read-then-write Database.Write calls do not fail with SQLITE_BUSY.
+		Task[] writers = Enumerable.Range(0, 16).Select(index => Task.Run(() => {
+			for (int round = 0; round < 5; round++) {
+				host.Db.Write(writer => {
+					long count = writer.Count("SELECT count(*) FROM kv_config");
+					return writer.Execute("INSERT INTO kv_config(key,value_json,updated_at) VALUES($p0,$p1,$p2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at", $"concurrent:{index}:{round}", count.ToString(), host.Db.Now);
+				});
+			}
+		})).ToArray();
+		await Task.WhenAll(writers);
+		Assert.Equal(80, session.Count("SELECT count(*) FROM kv_config WHERE key LIKE 'concurrent:%'"));
 	}
 }

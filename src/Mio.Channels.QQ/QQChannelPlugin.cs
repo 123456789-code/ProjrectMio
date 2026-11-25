@@ -6,12 +6,13 @@ using Mio.Core.Domain;
 using Mio.Core.Plugins;
 using Mio.Core.Storage;
 
-namespace Mio.Channels.Qq;
+namespace Mio.Channels.QQ;
 
 /// <summary>QQ（NapCat OneBot11 正向 WebSocket）通道插件，负责保活收发消息并暴露 qq_call 工具。</summary>
-public sealed class QqChannelPlugin : IChannelPlugin, IToolProvider {
+public sealed class QQChannelPlugin : IChannelPlugin, IToolProvider {
 	public string ChannelId => "qq-main";
 	public string ChannelType => "qq";
+	public string ConfigSection => "QQ";
 	public string DisplayName => "QQ (NapCat)";
 	public string Name => "qq";
 
@@ -60,7 +61,7 @@ public sealed class QqChannelPlugin : IChannelPlugin, IToolProvider {
 	}
 
 	private static string? Field(JsonObject? node, string key) {
-		return node?.FirstOrDefault(pair => pair.Key.Equals(key, StringComparison.OrdinalIgnoreCase)).Value?.ToString();
+		return node?[key]?.ToString();
 	}
 
 	private static string? Token(JsonObject settings, string bot) {
@@ -102,7 +103,7 @@ public sealed class QqChannelPlugin : IChannelPlugin, IToolProvider {
 				Current = link;
 			}
 			try {
-				JsonObject settings = context.Settings.FirstOrDefault(pair => pair.Key.Equals("Qq", StringComparison.OrdinalIgnoreCase)).Value?.AsObject() ?? throw new InvalidDataException("缺少通道配置");
+				JsonObject settings = context.Settings["QQ"]?.AsObject() ?? throw new InvalidDataException("缺少通道配置");
 				string bot = Field(settings, "BotId") ?? throw new InvalidDataException("缺少 BotId");
 				string? secret = Token(settings, bot);
 				if (!string.IsNullOrEmpty(secret)) {
@@ -120,7 +121,15 @@ public sealed class QqChannelPlugin : IChannelPlugin, IToolProvider {
 				}
 				finally {
 					link.Closed.Cancel();
-					await reader;
+					try {
+						await reader;
+					}
+					catch (OperationCanceledException) {
+						// Preserve original login/connection error instead of masking it with reader cancellation.
+					}
+					catch (WebSocketException) {
+						// Ignore transport close error during reader teardown.
+					}
 				}
 			}
 			catch (OperationCanceledException) when (token.IsCancellationRequested) {
@@ -222,7 +231,7 @@ public sealed class QqChannelPlugin : IChannelPlugin, IToolProvider {
 	private void Append(ChannelContext context, JsonObject data, string user) {
 		using SqlSession session = context.Database.Open();
 		JsonObject? conversation = data["message_type"]?.ToString() switch {
-			"private" => session.One("SELECT c.conversation_id FROM channel_bindings b JOIN conversations c ON c.owner_person_id=b.person_id WHERE b.channel_type=$p0 AND b.channel_instance_id=$p1 AND b.external_user_id=$p2 AND b.active=1 AND c.kind IN ('private','owner_unified') ORDER BY c.kind='owner_unified' DESC LIMIT 1", ChannelType, ChannelId, user),
+			"private" => session.One("SELECT c.conversation_id FROM channel_bindings b JOIN conversations c ON c.owner_person_id=b.person_id WHERE b.channel_type=$p0 AND b.channel_instance_id IN ($p1,'default') AND b.external_user_id=$p2 AND b.active=1 AND c.kind IN ('private','owner_unified') ORDER BY (b.channel_instance_id=$p1) DESC, c.kind='owner_unified' DESC LIMIT 1", ChannelType, ChannelId, user),
 			"group" => session.One("SELECT conversation_id FROM conversations WHERE kind='group' AND channel_type=$p0 AND external_conversation_id=$p1", ChannelType, "group:" + data["group_id"]),
 			_ => null
 		};

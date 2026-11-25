@@ -22,7 +22,7 @@ public sealed partial class CloudflareTunnelPlugin : IChannelPlugin {
 	private static partial Regex QuickUrlRegex();
 
 	private static string? Field(JsonObject? node, string key) {
-		return node?.FirstOrDefault(pair => pair.Key.Equals(key, StringComparison.OrdinalIgnoreCase)).Value?.ToString();
+		return node?[key]?.ToString();
 	}
 
 	private static string ResolveExecutable(JsonObject settings) {
@@ -81,7 +81,7 @@ public sealed partial class CloudflareTunnelPlugin : IChannelPlugin {
 			}
 			Process? process = null;
 			try {
-				JsonObject settings = context.Settings.FirstOrDefault(pair => pair.Key.Equals("Cloudflare", StringComparison.OrdinalIgnoreCase)).Value?.AsObject()
+				JsonObject settings = context.Settings["Cloudflare"]?.AsObject()
 					?? throw new InvalidDataException("缺少 Channels.Cloudflare 配置节");
 				string exe = ResolveExecutable(settings);
 				string protocol = Field(settings, "Protocol") is { Length: > 0 } proto ? proto : "http2";

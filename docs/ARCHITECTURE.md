@@ -15,7 +15,7 @@
 2. **真插件化与去腾讯依赖**
    - `Mio.Core` 与 `Mio.Host` **零引用**任何 QQ / NapCat / OneBot 代码、工具名或配置字段。
    - 通用发送、联系人查询、提醒、记忆、历史翻查、运行状态全部属于宿主核心能力。
-   - `Mio.Channels.Qq` 是完全独立、可随时停用或卸载的 `IChannelPlugin`。V2 将按同一接口优先接入 `Mio.Channels.Telegram`。
+   - `Mio.Channels.QQ` 是完全独立、可随时停用或卸载的 `IChannelPlugin`。V2 将按同一接口优先接入 `Mio.Channels.Telegram`。
 3. **本地 / 远端服务器跨平台兼容（Day 0 要求）**
    - `Mio.Core` 与 `Mio.Host` 必须同时原生运行于 **Windows** 与 **Linux 无桌面服务器**。
    - 核心与宿主中**禁止**使用 Windows 专属命名管道、注册表或 Win32 P/Invoke。
@@ -73,7 +73,7 @@ E:\code\ProjrectMio\
 │  │  ├─ Auth\                      # Session Cookie、CSRF/Origin、反代 ForwardedHeaders、本地票据
 │  │  ├─ Hosting\                   # 后台服务、优雅停机、静态托管 web/dist
 │  │  └─ Program.cs
-│  ├─ Mio.Channels.Qq\              # 独立 QQ / NapCat OneBot11 插件（net10.0，可移除）
+│  ├─ Mio.Channels.QQ\              # 独立 QQ / NapCat OneBot11 插件（net10.0，可移除）
 │  └─ Mio.Tray\                     # 可选 Windows 托盘程序（net10.0-windows，仅调本机 HTTP API）
 ├─ tests\
 │  └─ Mio.Tests\                    # xUnit 自动化测试（含 FakeClock 遗忘实验、无 QQ 解耦验收）
@@ -372,4 +372,4 @@ E:\code\ProjrectMio\
 - **阶段 1**：`ProjectMio.slnx` 骨架、`Mio.Core` 存储/模型/权限/插件总线、`Mio.Host` 完整 REST + WebSocket 骨架与基础测试（跑通给 Opus 真联调）。
 - **阶段 2**：`IAgentEngine`（`DshAcpEngine` 按隔离域独立会话 + `DeepSeekApiEngine` 预留骨架）、自然聊天流、全部宿主原生工具、实用插件、WebUI 审批与限时自动批准窗口。
 - **阶段 3**：五层记忆与衰减引擎、后台整理队列与开销护栏、L0 FTS 翻档、人格演化版本、POI 自主活动与双轨投递 + **FakeClock 遗忘/强化/纠错/隐私隔离自动化验收**。
-- **阶段 4**：独立 `Mio.Channels.Qq` 插件（含“卸载 QQ 宿主全功能运行”验收）、`Mio.Tray` Windows 托盘、`FishAgent` 只读数据导入器与“接得上昨天”连续性对照验收。
+- **阶段 4**：独立 `Mio.Channels.QQ` 插件（含“卸载 QQ 宿主全功能运行”验收）、`Mio.Tray` Windows 托盘、`FishAgent` 只读数据导入器与“接得上昨天”连续性对照验收。

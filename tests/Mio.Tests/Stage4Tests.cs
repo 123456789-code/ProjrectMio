@@ -17,12 +17,12 @@ using Xunit;
 namespace Mio.Tests;
 
 public sealed class Stage4Tests {
-	private static string AssemblyPath => Path.Combine(AppContext.BaseDirectory, "Mio.Channels.Qq.dll");
+	private static string AssemblyPath => Path.Combine(AppContext.BaseDirectory, "Mio.Channels.QQ.dll");
 
 	[Fact]
 	public async Task HostWorksWithoutChannelAssemblies() {
 		foreach (var assembly in new[] { typeof(Database).Assembly, typeof(Mio.Host.Program).Assembly }) {
-			Assert.DoesNotContain(assembly.GetReferencedAssemblies(), reference => reference.Name == "Mio.Channels.Qq");
+			Assert.DoesNotContain(assembly.GetReferencedAssemblies(), reference => reference.Name == "Mio.Channels.QQ");
 		}
 		await using var host = new TestHost();
 		using HttpClient owner = await host.LoginAsync("owner");
@@ -52,8 +52,8 @@ public sealed class Stage4Tests {
 		File.WriteAllText(config, """{"network":{"webSocketServers":[{"enable":true,"token":"test-secret"}]}}""");
 		try {
 			await using var host = new TestHost(settings: new Dictionary<string, string?> {
-				["PluginAssemblies:0"] = AssemblyPath, ["Channels:qQ:eNdpoint"] = server.Urls.Single().Replace("http://", "ws://"),
-				["Channels:qQ:BotId"] = "900", ["Channels:qQ:NapCatConfigPath"] = config
+				["PluginAssemblies:0"] = AssemblyPath, ["Channels:QQ:Endpoint"] = server.Urls.Single().Replace("http://", "ws://"),
+				["Channels:QQ:BotId"] = "900", ["Channels:QQ:NapCatConfigPath"] = config
 			});
 			using HttpClient owner = await host.LoginAsync("owner");
 			JsonObject channel = Assert.Single((await owner.GetFromJsonAsync<JsonObject>("/api/channels", token))!["items"]!.AsArray())!.AsObject();
@@ -63,11 +63,12 @@ public sealed class Stage4Tests {
 			}
 			Assert.False(await ToolVisibleAsync());
 			using SqlSession session = host.Db.Open();
+			Assert.Null(session.One("SELECT value_json FROM kv_config WHERE key='channel:qq-main'"));
 			string person = session.One("SELECT person_id FROM accounts WHERE role='owner'")!.Required("person_id");
 			string guest = host.CreateAccount("guest").Required("person_id");
 			IdentityRepository identities = host.Services.GetRequiredService<IdentityRepository>();
-			foreach (var binding in new[] { (Person: person, User: "101"), (Person: guest, User: "202") }) {
-				identities.Bind(new JsonObject { ["person_id"] = binding.Person, ["external_user_id"] = binding.User, ["channel_type"] = "qq", ["channel_instance_id"] = "qq-main" });
+			foreach (var binding in new[] { (Person: person, User: "101", Instance: "qq-main"), (Person: guest, User: "202", Instance: "default") }) {
+				identities.Bind(new JsonObject { ["person_id"] = binding.Person, ["external_user_id"] = binding.User, ["channel_type"] = "qq", ["channel_instance_id"] = binding.Instance });
 			}
 			session.Execute("INSERT INTO conversations(conversation_id,kind,isolation_scope_id,title,channel_type,external_conversation_id,created_at,updated_at) VALUES('conv:group:qq:12','group','scope:group:qq:12','test','qq','group:12',$p0,$p0)", host.Db.Now);
 			string approval = host.Services.GetRequiredService<ApprovalService>().Request(null, "example", [], "test", "test", false, host.Clock.Instant.AddMinutes(5)).Required("approval_id");

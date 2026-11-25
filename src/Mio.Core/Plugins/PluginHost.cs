@@ -42,6 +42,11 @@ public interface IChannelPlugin {
 	string ChannelId { get; }
 	string ChannelType { get; }
 	string DisplayName { get; }
+	string ConfigSection {
+		get {
+			return string.IsNullOrEmpty(ChannelType) ? ChannelId : char.ToUpperInvariant(ChannelType[0]) + ChannelType[1..];
+		}
+	}
 	Task StartAsync(ChannelContext context, CancellationToken cancellation_token);
 	Task StopAsync();
 	Task<DeliveryReceipt> SendAsync(OutboundMessage message, CancellationToken cancellation_token);
@@ -111,6 +116,10 @@ public sealed class PluginHost(IEnumerable<IChannelPlugin> channels, IEnumerable
 
 	/// <summary>动态启用或停用指定通道插件，并把开关状态持久化到 kv_config。</summary>
 	public async Task SetAsync(string id, bool enabled, CancellationToken cancellation_token) {
+		await ApplyStateAsync(id, enabled, persist: true, cancellation_token);
+	}
+
+	private async Task ApplyStateAsync(string id, bool enabled, bool persist, CancellationToken cancellation_token) {
 		IChannelPlugin plugin = Get(id);
 		await Lifecycle.WaitAsync(cancellation_token);
 		try {
@@ -123,8 +132,9 @@ public sealed class PluginHost(IEnumerable<IChannelPlugin> channels, IEnumerable
 				}
 				Enabled[id] = enabled;
 			}
-			using SqlSession session = context.Database.Open();
-			session.Execute("INSERT INTO kv_config VALUES($p0,$p1,$p2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at", "channel:" + id, enabled ? "true" : "false", context.Database.Now);
+			if (persist) {
+				context.Database.Write(session => session.Execute("INSERT INTO kv_config(key,value_json,updated_at) VALUES($p0,$p1,$p2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at", "channel:" + id, enabled ? "true" : "false", context.Database.Now));
+			}
 		}
 		finally {
 			Lifecycle.Release();
@@ -132,18 +142,49 @@ public sealed class PluginHost(IEnumerable<IChannelPlugin> channels, IEnumerable
 	}
 
 	public async Task StartAsync(CancellationToken cancellation_token) {
-		using SqlSession session = context.Database.Open();
+		Dictionary<string, bool> saved_states = [];
+		using (SqlSession session = context.Database.Open()) {
+			foreach (IChannelPlugin plugin in Channels.Values) {
+				JsonObject? saved = session.One("SELECT value_json FROM kv_config WHERE key=$p0", "channel:" + plugin.ChannelId);
+				if (saved?["value"] is JsonValue value && value.TryGetValue(out bool flag)) {
+					saved_states[plugin.ChannelId] = flag;
+				}
+			}
+		}
 		foreach (IChannelPlugin plugin in Channels.Values) {
-			JsonObject? saved = session.One("SELECT value_json FROM kv_config WHERE key=$p0", "channel:" + plugin.ChannelId);
-			bool enabled = (bool?)saved?["value"] ?? (bool?)context.Settings[plugin.ChannelId]?["Enabled"] ?? (bool?)context.Settings[plugin.ChannelType]?["Enabled"] ?? false;
-			await SetAsync(plugin.ChannelId, enabled, cancellation_token);
+			bool enabled = saved_states.TryGetValue(plugin.ChannelId, out bool saved)
+				? saved
+				: (bool?)context.Settings[plugin.ConfigSection]?["Enabled"] ?? (bool?)context.Settings[plugin.ChannelId]?["Enabled"] ?? false;
+			if (!enabled) {
+				continue;
+			}
+			try {
+				await ApplyStateAsync(plugin.ChannelId, true, persist: false, cancellation_token);
+			}
+			catch (OperationCanceledException) when (cancellation_token.IsCancellationRequested) {
+				throw;
+			}
+			catch {
+				Enabled[plugin.ChannelId] = false;
+			}
 		}
 	}
 
 	public async Task StopAsync() {
-		foreach (IChannelPlugin plugin in Channels.Values.Where(plugin => IsEnabled(plugin.ChannelId))) {
-			await plugin.StopAsync();
-			Enabled[plugin.ChannelId] = false;
+		await Lifecycle.WaitAsync();
+		try {
+			foreach (IChannelPlugin plugin in Channels.Values.Where(plugin => IsEnabled(plugin.ChannelId))) {
+				try {
+					await plugin.StopAsync();
+				}
+				catch {
+					// Ensure remaining channel plugins still get stopped cleanly during host shutdown.
+				}
+				Enabled[plugin.ChannelId] = false;
+			}
+		}
+		finally {
+			Lifecycle.Release();
 		}
 	}
 }

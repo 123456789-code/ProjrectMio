@@ -26,9 +26,22 @@ public sealed class Database {
 		session.Execute("PRAGMA journal_mode=WAL");
 		using Stream schema = typeof(Database).Assembly.GetManifestResourceStream("Mio.Core.Storage.Schema.sql")!;
 		using var reader = new StreamReader(schema);
-		session.Begin();
+		session.Begin(immediate: true);
 		session.Execute(reader.ReadToEnd());
+		Migrate(session);
 		session.Commit();
+	}
+
+	private static void Migrate(SqlSession session) {
+		HashSet<string> persona_columns = session.Rows("PRAGMA table_info(persona_versions)")
+			.Select(row => row.Required("name"))
+			.ToHashSet(StringComparer.OrdinalIgnoreCase);
+		if (!persona_columns.Contains("editor_account_id")) {
+			session.Execute("ALTER TABLE persona_versions ADD COLUMN editor_account_id TEXT REFERENCES accounts(account_id)");
+		}
+		if (!persona_columns.Contains("editor_username")) {
+			session.Execute("ALTER TABLE persona_versions ADD COLUMN editor_username TEXT");
+		}
 	}
 
 	public SqlSession Open() {
@@ -38,7 +51,7 @@ public sealed class Database {
 	/// <summary>在单个写事务中执行回调并自动提交。</summary>
 	public T Write<T>(Func<SqlSession, T> action) {
 		using SqlSession session = Open();
-		session.Begin();
+		session.Begin(immediate: true);
 		T result = action(session);
 		session.Commit();
 		return result;
@@ -66,8 +79,8 @@ public sealed class SqlSession : IDisposable {
 		Execute("PRAGMA busy_timeout=5000");
 	}
 
-	internal void Begin() {
-		Transaction = Connection.BeginTransaction();
+	internal void Begin(bool immediate = false) {
+		Transaction = Connection.BeginTransaction(System.Data.IsolationLevel.Unspecified, deferred: !immediate);
 	}
 
 	internal void Commit() {

@@ -70,7 +70,8 @@ public sealed class HostNativeToolProvider(Database db, ChatRepository chat, Run
 			foreach (JsonObject contact in contacts) {
 				List<JsonObject> bindings = session.Rows("SELECT channel_type,channel_instance_id,external_user_id FROM channel_bindings WHERE person_id=$p0 AND active=1", contact["person_id"]);
 				foreach (JsonObject binding in bindings) {
-					binding["enabled"] = turn.Plugins.IsEnabled(binding.Required("channel_instance_id"));
+					string resolved = ResolveChannelInstance(turn.Plugins, binding.Required("channel_type"), binding.Required("channel_instance_id"));
+					binding["enabled"] = turn.Plugins.IsEnabled(resolved);
 				}
 				contact["bindings"] = new JsonArray([.. bindings]);
 				JsonObject? conv = session.One("SELECT conversation_id,isolation_scope_id,last_message_at,(SELECT count(*) FROM messages m WHERE m.conversation_id=c.conversation_id AND m.sender_kind IN ('person','mio')) AS message_count FROM conversations c WHERE owner_person_id=$p0 AND kind IN ('private','owner_unified') ORDER BY kind='owner_unified' DESC LIMIT 1", contact["person_id"]);
@@ -427,20 +428,21 @@ public sealed class HostNativeToolProvider(Database db, ChatRepository chat, Run
 			JsonObject row = writer.One("INSERT INTO messages(message_id,conversation_id,isolation_scope_id,sender_kind,sender_display_name,source_channel,content_text,trace_id,created_at) VALUES($p0,$p1,$p2,'mio','御坂澪',$p6,$p3,$p4,$p5) RETURNING *", message_id, conversation_id, conversation["isolation_scope_id"], text, turn.TraceId, db.Now, reply_source)!;
 			writer.Execute("UPDATE conversations SET updated_at=$p1,last_message_at=$p1 WHERE conversation_id=$p0", conversation_id, db.Now);
 			foreach (JsonObject route in routes) {
-				string instance = route.Required("channel_instance_id");
 				string type = route.Required("channel_type");
+				string raw_instance = route.Required("channel_instance_id");
+				string instance = ResolveChannelInstance(turn.Plugins, type, raw_instance);
 				bool selected;
 				if (channel is not null) {
-					selected = channel == instance || channel == type;
+					selected = channel == instance || channel == raw_instance || channel == type;
 				}
 				else if (recipient is null && turn.SourceChannelOverride is null) {
-					selected = (string?)incoming?["source_channel"] == type && (string?)incoming?["channel_instance_id"] == instance;
+					selected = (string?)incoming?["source_channel"] == type && ((string?)incoming?["channel_instance_id"] == instance || raw_instance == "default");
 					if (selected && conversation.Optional("external_conversation_id") is null) {
 						selected = (string?)incoming?["sender_external_id"] == route.Optional("target_address");
 					}
 				}
 				else {
-					selected = conversation_id != "conv:owner" || sync.Contains(type) || sync.Contains(instance);
+					selected = conversation_id != "conv:owner" || sync.Contains(type) || sync.Contains(instance) || sync.Contains(raw_instance);
 				}
 				if (selected && turn.Plugins.IsEnabled(instance)) {
 					deliveries.Add(writer.One("INSERT INTO deliveries(delivery_id,message_id,conversation_id,recipient_person_id,channel_type,channel_instance_id,target_address,status,created_at,updated_at) VALUES($p0,$p1,$p2,$p3,$p4,$p5,$p6,'queued',$p7,$p7) RETURNING *", Database.Id(), message_id, conversation_id, owner, type, instance, route["target_address"], db.Now));
@@ -467,5 +469,12 @@ public sealed class HostNativeToolProvider(Database db, ChatRepository chat, Run
 		}
 		turn.Sink.ConversationEvent("message.updated", conversation_id, new { ConversationId = conversation_id, MessageId = message_id, Status = "sent", Deliveries = deliveries });
 		return receipt.DeepClone().AsObject();
+	}
+
+	private static string ResolveChannelInstance(PluginHost plugins, string channel_type, string channel_instance_id) {
+		if (channel_instance_id == "default" && !plugins.IsEnabled(channel_instance_id)) {
+			return plugins.EnabledChannels.FirstOrDefault(plugin => plugin.ChannelType == channel_type)?.ChannelId ?? channel_instance_id;
+		}
+		return channel_instance_id;
 	}
 }

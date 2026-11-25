@@ -471,7 +471,7 @@ const toolsCatalog = [
 	{ name: 'persona_update', provider: 'mio-core', category: 'host_native', enabled: true, description: '局部微调或大幅重写人格，完整保留历史版本', input_schema: { type: 'object', properties: { mode: { type: 'string' }, body: { type: 'string' }, reason: { type: 'string' } }, required: ['mode', 'body', 'reason'] }, constraints: [] },
 	{ name: 'poi_manage', provider: 'mio-core', category: 'host_native', enabled: true, description: '管理御坂澪的自由兴趣点清单', input_schema: { type: 'object', properties: { action: { type: 'string' }, title: { type: 'string' } }, required: ['action'] }, constraints: [] },
 	{ name: 'schedule_wake', provider: 'mio-core', category: 'host_native', enabled: true, description: '创建、查看或取消定时提醒与个人再唤醒', input_schema: { type: 'object', properties: { action: { type: 'string' }, at: { type: 'string' }, topic: { type: 'string' } }, required: ['action'] }, constraints: [] },
-	{ name: 'qq_call', provider: 'Mio.Channels.Qq', category: 'channel_plugin', enabled: true, description: 'QQ 插件专属 OneBot 操作（插件关闭后自动卸载）', input_schema: { type: 'object', properties: { action: { type: 'string' }, parameters: { type: 'object' } }, required: ['action', 'parameters'] }, constraints: ['仅当 QQ 通道插件开启时可用'] }
+	{ name: 'qq_call', provider: 'Mio.Channels.QQ', category: 'channel_plugin', enabled: true, description: 'QQ 插件专属 OneBot 操作（插件关闭后自动卸载）', input_schema: { type: 'object', properties: { action: { type: 'string' }, parameters: { type: 'object' } }, required: ['action', 'parameters'] }, constraints: ['仅当 QQ 通道插件开启时可用'] }
 ];
 
 const sessions = new Map();

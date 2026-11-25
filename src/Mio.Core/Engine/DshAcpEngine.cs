@@ -39,7 +39,12 @@ public sealed class DshAcpEngine(Database db, MioConfiguration settings, Approva
 
 	public Task RestartAsync(CancellationToken token) {
 		foreach (CancellationTokenSource source in Running.Values) {
-			source.Cancel();
+			try {
+				source.Cancel();
+			}
+			catch (ObjectDisposedException) {
+				// Ignore turns that completed and disposed their CTS concurrently.
+			}
 		}
 		return Task.CompletedTask;
 	}
@@ -101,17 +106,27 @@ public sealed class DshAcpEngine(Database db, MioConfiguration settings, Approva
 				return await ExchangeAsync(child, request, cancel.Token);
 			}
 			finally {
-				child.StandardInput.Close();
-				if (!child.HasExited) {
-					using var exit_timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-					try {
-						await child.WaitForExitAsync(exit_timeout.Token);
-					}
-					catch (OperationCanceledException) {
-						if (!child.HasExited) {
-							child.Kill(true);
+				try {
+					child.StandardInput.Close();
+				}
+				catch {
+					// Ignore broken pipe when child already exited.
+				}
+				try {
+					if (!child.HasExited) {
+						using var exit_timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+						try {
+							await child.WaitForExitAsync(exit_timeout.Token);
+						}
+						catch (OperationCanceledException) {
+							if (!child.HasExited) {
+								child.Kill(true);
+							}
 						}
 					}
+				}
+				catch {
+					// Ignore process teardown race if child exited concurrently.
 				}
 			}
 		}
@@ -187,18 +202,29 @@ public sealed class DshAcpEngine(Database db, MioConfiguration settings, Approva
 		Directory.CreateDirectory(cwd);
 		var parameters = new JsonObject { ["cwd"] = cwd, ["mcpServers"] = new JsonArray(bridge(request)) };
 		bool fresh = id is null;
+		if (!fresh) {
+			try {
+				JsonObject resume_parameters = parameters.DeepClone().AsObject();
+				resume_parameters["sessionId"] = id;
+				await CallAsync("session/resume", resume_parameters, token);
+			}
+			catch (OperationCanceledException) {
+				throw;
+			}
+			catch {
+				await RotateScopeAsync(request.Scope, CancellationToken.None);
+				fresh = true;
+				id = null;
+			}
+		}
 		if (fresh) {
 			id = (await CallAsync("session/new", parameters, token)).Required("sessionId");
 			db.Write(session => {
-				if (session.Count("SELECT count(*) FROM kv_config WHERE key LIKE 'dsh-session:%' AND json_extract(value_json,'$')=$p0", id) != 0) {
+				if (session.Count("SELECT count(*) FROM kv_config WHERE key LIKE 'dsh-session:%' AND key<>$p1 AND json_extract(value_json,'$')=$p0", id, key) != 0) {
 					throw DomainError.Conflict("重复的 ACP 会话");
 				}
-				return session.Execute("INSERT INTO kv_config VALUES($p0,$p1,$p2)", key, JsonSerializer.Serialize(id), db.Now);
+				return session.Execute("INSERT INTO kv_config(key,value_json,updated_at) VALUES($p0,$p1,$p2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at", key, JsonSerializer.Serialize(id), db.Now);
 			});
-		}
-		else {
-			parameters["sessionId"] = id;
-			await CallAsync("session/resume", parameters, token);
 		}
 		string prompt = request.BuildInput(id!, fresh).ToJsonString(TurnRequest.PromptJson);
 		try {
@@ -206,7 +232,12 @@ public sealed class DshAcpEngine(Database db, MioConfiguration settings, Approva
 			return new(text.ToString(), result.Required("stopReason"));
 		}
 		catch (OperationCanceledException) {
-			Write(new { Jsonrpc = "2.0", Method = "session/cancel", Params = new { SessionId = id } });
+			try {
+				Write(new { Jsonrpc = "2.0", Method = "session/cancel", Params = new { SessionId = id } });
+			}
+			catch {
+				// Preserve cancellation instead of failing with IOException on closed stdin.
+			}
 			throw;
 		}
 		finally {

@@ -15,6 +15,6 @@
 	<ItemGroup>
 		<ProjectReference Include="..\..\src\Mio.Core\Mio.Core.csproj" />
 		<ProjectReference Include="..\..\src\Mio.Host\Mio.Host.csproj" />
-		<ProjectReference Include="..\..\src\Mio.Channels.Qq\Mio.Channels.Qq.csproj" />
+		<ProjectReference Include="..\..\src\Mio.Channels.QQ\Mio.Channels.QQ.csproj" />
 	</ItemGroup>
 </Project>
