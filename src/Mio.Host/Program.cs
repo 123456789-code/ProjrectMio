@@ -52,6 +52,7 @@ public partial class Program {
 		builder.Services.AddSingleton<SocketHub>();
 		builder.Services.AddSingleton(services => TraySecret.Create(services.GetRequiredService<Database>()));
 		builder.Services.AddSingleton<TrayTickets>();
+		builder.Services.AddSingleton<LoginRateLimiter>();
 		builder.Services.AddSingleton<HttpClient>();
 		builder.Services.AddSingleton<ContextBuilder>();
 		builder.Services.AddSingleton<ChatOrchestrator>();

@@ -27,6 +27,7 @@ public sealed class TurnContext(string trace_id, JsonObject conversation, JsonAr
 	public IAgentEngine Engine { get; } = engine;
 	public IRealtimeSink Sink { get; } = sink;
 	public string? SourceChannelOverride { get; init; }
+	public string? SpeakerRole { get; init; }
 	public JsonArray Sent { get; } = [];
 	public JsonArray Calls { get; } = [];
 	public string StopReason { get; internal set; } = "error";

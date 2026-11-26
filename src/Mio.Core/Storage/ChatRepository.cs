@@ -22,42 +22,75 @@ public sealed class ChatRepository(Database db) {
 		return session.Count("SELECT count(*) FROM conversations WHERE conversation_id=$p2 AND " + VISIBLE, role, person_id, conversation_id) != 0;
 	}
 
-	/// <summary>写入外部通道收到的消息（按平台事件 ID 去重），并广播入站事件唤醒调度器。</summary>
-	public Message AppendInbound(string conversation_id, string channel_type, string channel_instance_id, string external_user_id, string display_name, string text, string? platform_event_id) {
+	/// <summary>写入外部通道收到的消息（按平台事件 ID 去重），可选同步落盘入站附件并广播入站事件唤醒调度器。</summary>
+	public Message AppendInbound(string conversation_id, string channel_type, string channel_instance_id, string external_user_id, string display_name, string text, string? platform_event_id, IReadOnlyList<Upload>? uploads = null) {
 		bool created = false;
-		Message saved = db.Write(session => {
-			JsonObject? seen = session.One("SELECT * FROM messages WHERE source_channel=$p0 AND platform_event_id=$p1", channel_type, platform_event_id);
-			if (seen is not null) {
-				return seen.Deserialize<Message>(Database.Json)!;
+		var created_files = new List<string>();
+		Message saved;
+		try {
+			saved = db.Write(session => {
+				JsonObject? seen = session.One("SELECT * FROM messages WHERE source_channel=$p0 AND platform_event_id=$p1", channel_type, platform_event_id);
+				if (seen is not null) {
+					return seen.Deserialize<Message>(Database.Json)!;
+				}
+				JsonObject conversation = session.One("SELECT isolation_scope_id FROM conversations WHERE conversation_id=$p0", conversation_id) ?? throw DomainError.Missing();
+				JsonObject? binding = session.One("SELECT person_id FROM channel_bindings WHERE channel_type=$p0 AND channel_instance_id IN ($p1,'default') AND external_user_id=$p2 AND active=1 ORDER BY (channel_instance_id=$p1) DESC LIMIT 1", channel_type, channel_instance_id, external_user_id);
+				string now = db.Now;
+				string message_id = Database.Id();
+				var message = new Message {
+					MessageId = message_id,
+					ConversationId = conversation_id,
+					IsolationScopeId = conversation.Required("isolation_scope_id"),
+					PlatformEventId = platform_event_id,
+					SenderKind = "person",
+					SenderPersonId = binding?.Required("person_id"),
+					SenderExternalId = external_user_id,
+					SenderDisplayName = display_name,
+					SourceChannel = channel_type,
+					ContentText = text,
+					CreatedAt = now
+				};
+				session.Execute("""
+					INSERT INTO messages(message_id,conversation_id,isolation_scope_id,platform_event_id,sender_kind,sender_person_id,sender_external_id,sender_display_name,source_channel,content_text,attachments_json,status,created_at)
+					VALUES($p0,$p1,$p2,$p3,$p4,$p5,$p6,$p7,$p8,$p9,'[]',$p10,$p11)
+					""", message.MessageId, message.ConversationId, message.IsolationScopeId, message.PlatformEventId, message.SenderKind, message.SenderPersonId, message.SenderExternalId, message.SenderDisplayName, message.SourceChannel, message.ContentText, message.Status, message.CreatedAt);
+				if (uploads is { Count: > 0 }) {
+					JsonArray attachment_ids = SaveUploads(session, message_id, conversation_id, uploads, created_files, now);
+					session.Execute("UPDATE messages SET attachments_json=$p1 WHERE message_id=$p0", message_id, attachment_ids);
+				}
+				created = true;
+				session.Execute("UPDATE conversations SET updated_at=$p1,last_message_at=$p1 WHERE conversation_id=$p0", conversation_id, now);
+				return message;
+			});
+		}
+		catch {
+			foreach (string path in created_files) {
+				try {
+					File.Delete(path);
+				}
+				catch { }
 			}
-			JsonObject conversation = session.One("SELECT isolation_scope_id FROM conversations WHERE conversation_id=$p0", conversation_id) ?? throw DomainError.Missing();
-			JsonObject? binding = session.One("SELECT person_id FROM channel_bindings WHERE channel_type=$p0 AND channel_instance_id IN ($p1,'default') AND external_user_id=$p2 AND active=1 ORDER BY (channel_instance_id=$p1) DESC LIMIT 1", channel_type, channel_instance_id, external_user_id);
-			string now = db.Now;
-			var message = new Message {
-				MessageId = Database.Id(),
-				ConversationId = conversation_id,
-				IsolationScopeId = conversation.Required("isolation_scope_id"),
-				PlatformEventId = platform_event_id,
-				SenderKind = "person",
-				SenderPersonId = binding?.Required("person_id"),
-				SenderExternalId = external_user_id,
-				SenderDisplayName = display_name,
-				SourceChannel = channel_type,
-				ContentText = text,
-				CreatedAt = now
-			};
-			session.Execute("""
-				INSERT INTO messages(message_id,conversation_id,isolation_scope_id,platform_event_id,sender_kind,sender_person_id,sender_external_id,sender_display_name,source_channel,content_text,attachments_json,status,created_at)
-				VALUES($p0,$p1,$p2,$p3,$p4,$p5,$p6,$p7,$p8,$p9,'[]',$p10,$p11)
-				""", message.MessageId, message.ConversationId, message.IsolationScopeId, message.PlatformEventId, message.SenderKind, message.SenderPersonId, message.SenderExternalId, message.SenderDisplayName, message.SourceChannel, message.ContentText, message.Status, message.CreatedAt);
-			created = true;
-			session.Execute("UPDATE conversations SET updated_at=$p1,last_message_at=$p1 WHERE conversation_id=$p0", conversation_id, now);
-			return message;
-		});
+			throw;
+		}
 		if (created) {
 			db.NotifyInbound(saved, channel_instance_id);
 		}
 		return saved;
+	}
+
+	private JsonArray SaveUploads(SqlSession session, string message_id, string conversation_id, IReadOnlyList<Upload> uploads, List<string> created_files, string now) {
+		var ids = new JsonArray();
+		foreach (Upload upload in uploads) {
+			string attachment_id = Database.Id();
+			string path = BlobPath(attachment_id);
+			Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+			created_files.Add(path);
+			File.WriteAllBytes(path, upload.Data);
+			string kind = upload.MimeType is "image/png" or "image/jpeg" or "image/webp" or "image/gif" ? "image" : upload.MimeType.StartsWith("audio/", StringComparison.OrdinalIgnoreCase) ? "audio" : "file";
+			session.Execute("INSERT INTO attachments(attachment_id,message_id,conversation_id,kind,original_name,mime_type,size_bytes,sha256,storage_path,created_at) VALUES($p0,$p1,$p2,$p3,$p4,$p5,$p6,$p7,$p0,$p8)", attachment_id, message_id, conversation_id, kind, upload.Name, upload.MimeType, upload.Data.Length, upload.Hash, now);
+			ids.Add(attachment_id);
+		}
+		return ids;
 	}
 
 	public List<JsonObject> Conversations(string role, string? person_id, bool engine_ready) {

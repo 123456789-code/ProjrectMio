@@ -4,7 +4,7 @@
 
 ## 项目结构
 
-- `src/Mio.Core`：核心领域、单库 SQLite + FTS5、五层记忆与衰减整理、POI 自主活动、自然聊天流、13 个宿主原生工具、`IAgentEngine`（DSH-ACP + DeepSeek API）与动态插件加载（零通道耦合）
+- `src/Mio.Core`：核心领域、单库 SQLite + FTS5、五层记忆与衰减整理、POI 自主活动、自然聊天流、16 个宿主原生工具、`IAgentEngine`（DSH-ACP + DeepSeek API）与动态插件加载（零通道耦合）
 - `src/Mio.Host`：跨平台（Windows / Linux）ASP.NET Core 宿主（REST + `/api/ws` 实时推送 + 反代 `ForwardedHeaders` + 静态托管 `web/dist`）
 - `src/Mio.Channels.QQ`：完全独立的 NapCat/OneBot11 插件（不引用不加载时核心系统 100% 完整运行；严禁 QQ 审批）
 - `src/Mio.Channels.Telegram`：独立的 Telegram Bot 长轮询通道插件

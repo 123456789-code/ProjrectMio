@@ -16,7 +16,17 @@ public sealed class QuotaService(Database db, TimeZoneInfo zone) {
 			JsonObject config = RuntimeConfig.Read(session);
 			JsonObject? person = account_id is null ? null : session.One("SELECT a.role,a.person_id,p.daily_quota_override,p.use_shared_pool FROM accounts a LEFT JOIN persons p USING(person_id) WHERE account_id=$p0 AND disabled=0", account_id) ?? throw DomainError.Forbidden();
 			if (speaker_id is not null && account_id is null) {
-				person = session.One("SELECT coalesce(a.role,'guest') AS role,p.person_id,p.daily_quota_override,p.use_shared_pool FROM persons p LEFT JOIN accounts a USING(person_id) WHERE p.person_id=$p0", speaker_id) ?? new JsonObject { ["role"] = "guest", ["person_id"] = speaker_id };
+				person = session.One("""
+					SELECT coalesce(a.role,'guest') AS role,p.person_id,p.daily_quota_override,p.use_shared_pool
+					FROM persons p
+					LEFT JOIN accounts a ON a.person_id=p.person_id AND a.disabled=0
+					WHERE p.person_id=$p0
+					ORDER BY CASE a.role WHEN 'owner' THEN 0 WHEN 'trusted' THEN 1 WHEN 'guest' THEN 2 ELSE 3 END
+					LIMIT 1
+					""", speaker_id) ?? new JsonObject { ["role"] = "guest", ["person_id"] = speaker_id };
+			}
+			else if (category == "chat" && person is null) {
+				person = new JsonObject { ["role"] = "guest" };
 			}
 			string? role = person?.Optional("role");
 			string? id = person?.Optional("person_id");
@@ -24,7 +34,7 @@ public sealed class QuotaService(Database db, TimeZoneInfo zone) {
 				return false;
 			}
 			bool shared = category == "chat" && (role is "trusted" or "guest") && ((bool?)person?["use_shared_pool"] ?? (role == "guest"));
-			if (category == "chat" && role is "guest" or "trusted") {
+			if (category == "chat" && role is "guest" or "trusted" && id is not null) {
 				long cap = (long?)person?["daily_quota_override"] ?? (role == "guest" ? (long)config["quotas"]!["guest_per_person_daily"]! : -1);
 				if (cap >= 0 && session.Count("SELECT count(*) FROM usage_records WHERE day_key=$p0 AND person_id=$p1 AND category='chat'", day, id) >= cap) {
 					return false;

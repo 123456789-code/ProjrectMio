@@ -147,6 +147,9 @@ public sealed class ShellToolProvider(MioConfiguration settings, Database db, Ap
 	}
 
 	public override async Task<JsonNode?> InvokeAsync(string name, JsonObject arguments, CancellationToken cancellation_token) {
+		if (TurnContext.Ambient.Value?.SpeakerRole == "guest") {
+			throw new DomainError(403, "FORBIDDEN", "访客会话禁止执行 Shell 命令");
+		}
 		string path = arguments.Optional("cwd") ?? ".";
 		string cwd = Path.IsPathRooted(path) ? Path.GetFullPath(path) : Path.GetFullPath(path, Area.Root);
 		if (settings.TerritoryRoot is not null && Area.Contains(cwd)) {
@@ -187,6 +190,9 @@ public sealed class PythonToolProvider(MioConfiguration settings) : ToolProvider
 		return [Define("python_run", "在领地运行 Python", "code")];
 	}
 	public override Task<JsonNode?> InvokeAsync(string name, JsonObject arguments, CancellationToken cancellation_token) {
+		if (TurnContext.Ambient.Value?.SpeakerRole == "guest") {
+			throw new DomainError(403, "FORBIDDEN", "访客会话禁止执行 Python 代码");
+		}
 		string cwd = Area.Resolve(".");
 		Directory.CreateDirectory(cwd);
 		string executable = string.IsNullOrEmpty(settings.Tools.PythonInterpreter) ? OperatingSystem.IsWindows() ? "python" : "python3" : settings.Tools.PythonInterpreter;

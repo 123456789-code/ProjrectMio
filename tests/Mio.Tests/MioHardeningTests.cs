@@ -705,4 +705,65 @@ public sealed class MioHardeningTests {
 		ValueWebSocketReceiveResult closed = await socket.ReceiveAsync(buffer.AsMemory(), CancellationToken.None);
 		Assert.Equal(WebSocketMessageType.Close, closed.MessageType);
 	}
+
+	[Fact]
+	public async Task GuestDisablesShellAndPythonLoginRateLimitsAndConsolidatorWritesTrace() {
+		var engine = new ScriptedEngine();
+		await using var host = new TestHost(services => services.AddSingleton<IAgentEngine>(engine));
+		host.Services.GetRequiredService<RuntimeConfig>().Patch(new JsonObject { ["chat"] = new JsonObject { ["debounce_ms"] = 0, ["max_debounce_ms"] = 0 } });
+		using HttpClient owner = await host.LoginAsync("owner");
+		using HttpClient trusted = await host.LoginAsync("trusted");
+		using HttpClient guest = await host.LoginAsync("guest");
+
+		// 1. Guest session hides shell_exec & python_run and rejects direct calls.
+		IReadOnlyList<ToolDefinition>? guest_tools = null;
+		JsonNode? shell_res = null;
+		JsonNode? py_res = null;
+		engine.Scripts.Enqueue(async (request, _, token) => {
+			guest_tools = request.Tools;
+			shell_res = await request.InvokeAsync("shell_exec", new JsonObject { ["command"] = "echo hi" }, token);
+			py_res = await request.InvokeAsync("python_run", new JsonObject { ["code"] = "print(1)" }, token);
+			return new("", "end_turn");
+		});
+		using SqlSession session = host.Db.Open();
+		string guest_conv = session.One("SELECT conversation_id FROM conversations WHERE kind='private' AND owner_person_id=(SELECT person_id FROM accounts WHERE role='guest')")!.Required("conversation_id");
+		(await guest.PostAsJsonAsync($"/api/conversations/{guest_conv}/messages", new { ClientMsgId = Database.Id(), Text = "run shell" }, Database.Json)).EnsureSuccessStatusCode();
+		await WaitTracesAsync(host, 1);
+		Assert.NotNull(guest_tools);
+		Assert.DoesNotContain(guest_tools!, t => t.Name is "shell_exec" or "python_run");
+		Assert.NotNull(shell_res?["error"]);
+		Assert.NotNull(py_res?["error"]);
+
+		// 2. Trusted /api/status hides admin-only operational metrics.
+		JsonObject trusted_status = (await trusted.GetFromJsonAsync<JsonObject>("/api/status"))!;
+		Assert.Null(trusted_status["queues"]);
+		Assert.Null(trusted_status["usage_today"]);
+		Assert.Null(trusted_status["storage"]);
+		Assert.NotNull(trusted_status["engine"]?["since"]);
+
+		// 3. QuotaService counts anonymous external speakers in guest shared pool.
+		host.Services.GetRequiredService<RuntimeConfig>().Patch(new JsonObject { ["quotas"] = new JsonObject { ["guest_shared_pool_daily"] = 2 } });
+		Mio.Core.Security.QuotaService quotas = host.Services.GetRequiredService<Mio.Core.Security.QuotaService>();
+		Assert.True(quotas.TryRecord("chat", conversation_id: "conv:group:test"));
+		Assert.False(quotas.TryRecord("chat", conversation_id: "conv:group:test"));
+
+		// 4. AppendInbound persists attachments.
+		ChatRepository repo = host.Services.GetRequiredService<ChatRepository>();
+		Message inbound = repo.AppendInbound("conv:owner", "qq", "qq-main", "12345", "Tester", "[图片]", "ev-media-1", [new Upload("pic.png", "image/png", [137, 80, 78, 71])]);
+		Assert.Equal(1, session.Count("SELECT count(*) FROM attachments WHERE message_id=$p0 AND kind='image'", inbound.MessageId));
+
+		// 5. MemoryConsolidator writes turn_traces entry.
+		engine.Scripts.Enqueue((_, _, _) => Task.FromResult(new TurnResult("""{"episodes":[],"reinforcements":[],"fact_updates":[]}""", "end_turn")));
+		await host.Services.GetRequiredService<MemoryConsolidator>().ConsolidateNowAsync(force: true, CancellationToken.None);
+		Assert.True(session.Count("SELECT count(*) FROM turn_traces WHERE trigger_kind='memory_consolidation'") >= 1);
+
+		// 6. Login rate limiter returns 429 after 10 consecutive failures.
+		using HttpClient attacker = host.Client();
+		for (int i = 0; i < 10; i++) {
+			HttpResponseMessage fail = await attacker.PostAsJsonAsync("/api/auth/login", new { Username = "owner", Password = "wrong-password" });
+			Assert.Equal(HttpStatusCode.Unauthorized, fail.StatusCode);
+		}
+		HttpResponseMessage throttled = await attacker.PostAsJsonAsync("/api/auth/login", new { Username = "owner", Password = "wrong-password" });
+		Assert.Equal(HttpStatusCode.TooManyRequests, throttled.StatusCode);
+	}
 }

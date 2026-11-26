@@ -19,7 +19,7 @@ internal static class ControlApi {
 		admin.MapGet("/approvals", (Database db, ApprovalService approvals, string? status, int? limit) => {
 			approvals.Expire();
 			using SqlSession session = db.Open();
-			return new { Items = session.Rows("SELECT a.*,acc.username AS resolved_by_username FROM approvals a LEFT JOIN accounts acc ON acc.account_id=a.resolved_by_account_id WHERE ($p0 IS NULL OR a.status=$p0) ORDER BY a.created_at DESC LIMIT $p1", status, limit ?? 50), ActiveAutoWindow = approvals.Active() };
+			return new { Items = session.Rows("SELECT a.*,acc.username AS resolved_by_username FROM approvals a LEFT JOIN accounts acc ON acc.account_id=a.resolved_by_account_id WHERE ($p0 IS NULL OR a.status=$p0) ORDER BY a.created_at DESC LIMIT $p1", status, Math.Clamp(limit ?? 50, 1, 200)), ActiveAutoWindow = approvals.Active() };
 		});
 		admin.MapPost("/approvals/{approval_id}/resolve", (HttpContext ctx, string approval_id, JsonObject body, ApprovalService approvals, AuditService audit) => {
 			string decision = body.Required("decision");
@@ -65,7 +65,7 @@ internal static class ControlApi {
 		});
 		admin.MapGet("/deliveries", (Database db, string? status, int? limit) => {
 			using SqlSession session = db.Open();
-			return new { Items = session.Rows("SELECT * FROM deliveries WHERE ($p0 IS NULL OR status=$p0) ORDER BY updated_at DESC LIMIT $p1", status, limit ?? 50) };
+			return new { Items = session.Rows("SELECT * FROM deliveries WHERE ($p0 IS NULL OR status=$p0) ORDER BY updated_at DESC LIMIT $p1", status, Math.Clamp(limit ?? 50, 1, 200)) };
 		});
 		admin.MapPost("/deliveries/{delivery_id}/retry", async (HttpContext ctx, string delivery_id, Database db, PluginHost plugins, SocketHub hub, AuditService audit, CancellationToken token) => {
 			JsonObject row = await RetryAsync(delivery_id, db, plugins, hub, token);
@@ -86,7 +86,7 @@ internal static class ControlApi {
 			});
 			return Results.Accepted();
 		});
-		admin.MapGet("/logs", (HostLog logs, string? source, int? lines) => source is null or "host" ? new { Source = "host", Lines = logs.Tail(lines ?? 200) } : throw DomainError.Missing());
+		admin.MapGet("/logs", (HostLog logs, string? source, int? lines) => source is null or "host" ? new { Source = "host", Lines = logs.Tail(Math.Clamp(lines ?? 200, 1, 2000)) } : throw DomainError.Missing());
 	}
 
 	private static object ChannelUpdate(string id, PluginHost plugins, SocketHub hub) {
@@ -122,23 +122,52 @@ internal static class ControlApi {
 	}
 
 	/// <summary>汇总宿主进程、模型内核、通道插件、任务队列、今日用量与存储占用快照。</summary>
-	private static object Status(Database db, QuotaService quotas, PluginHost plugins, MioConfiguration settings, IAgentEngine engine, ChatOrchestrator chat) {
+	private static object Status(HttpContext ctx, Database db, QuotaService quotas, PluginHost plugins, MioConfiguration settings, IAgentEngine engine, ChatOrchestrator chat) {
 		using Process process = Process.GetCurrentProcess();
 		using SqlSession session = db.Open();
+		bool admin = ctx.Role() is "root" or "owner";
+		long uptime_sec = (long)(DateTime.UtcNow - process.StartTime.ToUniversalTime()).TotalSeconds;
+		string stage = chat.Stage;
+		if (!admin) {
+			return new {
+				Host = new { Version = "1.0.0", Platform = OperatingSystem.IsWindows() ? "windows" : "linux", UptimeSec = uptime_sec },
+				Engine = new { engine.Name, engine.Ready, Stage = stage, Since = chat.StageSince },
+				Channels = plugins.Statuses()
+			};
+		}
 		JsonObject config = RuntimeConfig.Read(session);
 		string day = quotas.DayKey;
 		string blob_dir = Path.Combine(db.DirectoryPath, "attachments");
 		return new {
-			Host = new { Version = "1.0.0", Platform = OperatingSystem.IsWindows() ? "windows" : "linux", Pid = Environment.ProcessId, UptimeSec = (long)(DateTime.UtcNow - process.StartTime.ToUniversalTime()).TotalSeconds, MemoryMib = process.WorkingSet64 / (1024 * 1024), DotnetVersion = Environment.Version.ToString(), RemoteProxyMode = settings.TrustForwardedHeaders },
-			Engine = new { engine.Name, engine.Ready, ActiveScopes = engine.ActiveScopeCount, chat.Stage, Since = process.StartTime.ToUniversalTime() },
+			Host = new { Version = "1.0.0", Platform = OperatingSystem.IsWindows() ? "windows" : "linux", Pid = Environment.ProcessId, UptimeSec = uptime_sec, MemoryMib = process.WorkingSet64 / (1024 * 1024), DotnetVersion = Environment.Version.ToString(), RemoteProxyMode = settings.TrustForwardedHeaders },
+			Engine = new { engine.Name, engine.Ready, ActiveScopes = engine.ActiveScopeCount, Stage = stage, Since = chat.StageSince },
 			Channels = plugins.Statuses(),
 			Queues = new { QueuedMessages = session.Count("SELECT count(*) FROM messages WHERE status='queued'"), PendingDeliveries = session.Count("SELECT count(*) FROM deliveries WHERE status='queued'"), PendingApprovals = session.Count("SELECT count(*) FROM approvals WHERE status='pending' AND expires_at>$p0", db.Now), PendingReminders = session.Count("SELECT count(*) FROM reminders WHERE status='pending'") },
 			UsageToday = new { DayKey = day, ChatCalls = Calls("chat"), MemoryConsolidationCalls = Calls("memory_consolidation"), MemoryConsolidationCap = config["memory"]!["daily_consolidation_cap"], InitiativeCalls = Calls("initiative"), ReminderCalls = Calls("reminder"), GuestSharedUsed = session.Count("SELECT count(*) FROM usage_records WHERE day_key=$p0 AND counted_in_shared_pool=1", day), GuestSharedCap = config["quotas"]!["guest_shared_pool_daily"] },
-			Storage = new { DbBytes = new FileInfo(db.FilePath).Length, AttachmentsBytes = Directory.Exists(blob_dir) ? Directory.EnumerateFiles(blob_dir, "*", SearchOption.AllDirectories).Sum(path => new FileInfo(path).Length) : 0, AttachmentsWarnBytes = (long)config["storage"]!["attachments_warn_mib"]! * 1024 * 1024 }
+			Storage = new { DbBytes = new FileInfo(db.FilePath).Length, AttachmentsBytes = MeasureDirectoryBytes(blob_dir), AttachmentsWarnBytes = (long)config["storage"]!["attachments_warn_mib"]! * 1024 * 1024 }
 		};
 
 		long Calls(string category) {
 			return session.Count("SELECT count(*) FROM usage_records WHERE day_key=$p0 AND category=$p1", day, category);
 		}
+	}
+
+	private static long MeasureDirectoryBytes(string root) {
+		if (!Directory.Exists(root)) {
+			return 0;
+		}
+		long total = 0;
+		try {
+			foreach (string path in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)) {
+				try {
+					total += new FileInfo(path).Length;
+				}
+				catch (IOException) { }
+				catch (UnauthorizedAccessException) { }
+			}
+		}
+		catch (IOException) { }
+		catch (UnauthorizedAccessException) { }
+		return total;
 	}
 }

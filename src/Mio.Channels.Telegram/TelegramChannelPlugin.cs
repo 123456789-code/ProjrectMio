@@ -38,6 +38,33 @@ public sealed class TelegramChannelPlugin : IChannelPlugin, IToolProvider {
 			return PostAsync(method, form, ct);
 		}
 
+		internal async Task<(byte[] Data, string? ContentType)?> DownloadFileAsync(string file_id, int max_bytes, CancellationToken ct) {
+			JsonObject info = await CallJsonAsync("getFile", new JsonObject { ["file_id"] = file_id }, ct);
+			string? file_path = info["result"]?["file_path"]?.ToString();
+			if (string.IsNullOrWhiteSpace(file_path)) {
+				return null;
+			}
+			string url = $"{ApiBase}/file/bot{Token}/{file_path.TrimStart('/')}";
+			using HttpResponseMessage response = await Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
+			if (!response.IsSuccessStatusCode) {
+				return null;
+			}
+			if (response.Content.Headers.ContentLength is long len && len > max_bytes) {
+				return null;
+			}
+			await using Stream stream = await response.Content.ReadAsStreamAsync(ct);
+			using var buffer = new MemoryStream();
+			byte[] chunk = new byte[16 * 1024];
+			int read;
+			while ((read = await stream.ReadAsync(chunk, ct)) > 0) {
+				if (buffer.Length + read > max_bytes) {
+					return null;
+				}
+				buffer.Write(chunk, 0, read);
+			}
+			return buffer.Length == 0 ? null : (buffer.ToArray(), response.Content.Headers.ContentType?.MediaType);
+		}
+
 		private async Task<JsonObject> PostAsync(string method, HttpContent content, CancellationToken ct) {
 			string url = $"{ApiBase}/bot{Token}/{method}";
 			using HttpResponseMessage response = await Http.PostAsync(url, content, ct);
@@ -154,7 +181,10 @@ public sealed class TelegramChannelPlugin : IChannelPlugin, IToolProvider {
 							}
 							if (update["message"] is JsonObject message) {
 								try {
-									HandleInbound(context, message);
+									await HandleInboundAsync(context, session, message, loop_cancel.Token);
+								}
+								catch (OperationCanceledException) when (loop_cancel.IsCancellationRequested) {
+									throw;
 								}
 								catch {
 									// Isolate per-message inbound failure so subsequent updates and polling continue.
@@ -198,8 +228,8 @@ public sealed class TelegramChannelPlugin : IChannelPlugin, IToolProvider {
 		}
 	}
 
-	/// <summary>过滤机器人自身消息后，将 Telegram 私聊或群聊消息写入对应本地会话。</summary>
-	private void HandleInbound(ChannelContext context, JsonObject message) {
+	/// <summary>过滤机器人自身消息后，将 Telegram 私聊或群聊消息及下载的入站媒体写入对应本地会话。</summary>
+	private async Task HandleInboundAsync(ChannelContext context, BotSession session, JsonObject message, CancellationToken token) {
 		JsonObject? chat = message["chat"] as JsonObject;
 		JsonObject? from = message["from"] as JsonObject;
 		if (chat is null || from is null || from["is_bot"]?.GetValue<bool>() == true) {
@@ -212,32 +242,69 @@ public sealed class TelegramChannelPlugin : IChannelPlugin, IToolProvider {
 		if (string.IsNullOrEmpty(chat_id) || string.IsNullOrEmpty(user_id)) {
 			return;
 		}
-		using SqlSession sql = context.Database.Open();
-		JsonObject? conversation = chat_type switch {
-			"private" => sql.One(
-				"SELECT c.conversation_id FROM channel_bindings b JOIN conversations c ON c.owner_person_id=b.person_id WHERE b.channel_type=$p0 AND b.channel_instance_id IN ($p1,'default') AND b.external_user_id=$p2 AND b.active=1 AND c.kind IN ('private','owner_unified') ORDER BY (b.channel_instance_id=$p1) DESC, c.kind='owner_unified' DESC LIMIT 1",
-				ChannelType, ChannelId, user_id),
-			"group" or "supergroup" => sql.One(
-				"SELECT conversation_id FROM conversations WHERE kind='group' AND channel_type=$p0 AND external_conversation_id=$p1",
-				ChannelType, "group:" + chat_id),
-			_ => null
-		};
-		if (conversation is null) {
+		string? conversation_id;
+		using (SqlSession sql = context.Database.Open()) {
+			JsonObject? conversation = chat_type switch {
+				"private" => sql.One(
+					"SELECT c.conversation_id FROM channel_bindings b JOIN conversations c ON c.owner_person_id=b.person_id WHERE b.channel_type=$p0 AND b.channel_instance_id IN ($p1,'default') AND b.external_user_id=$p2 AND b.active=1 AND c.kind IN ('private','owner_unified') ORDER BY (b.channel_instance_id=$p1) DESC, c.kind='owner_unified' DESC LIMIT 1",
+					ChannelType, ChannelId, user_id),
+				"group" or "supergroup" => sql.One(
+					"SELECT conversation_id FROM conversations WHERE kind='group' AND channel_type=$p0 AND external_conversation_id=$p1",
+					ChannelType, "group:" + chat_id),
+				_ => null
+			};
+			conversation_id = conversation?.Required("conversation_id");
+		}
+		if (conversation_id is null) {
 			return;
 		}
 		string text = ExtractText(message);
-		if (string.IsNullOrWhiteSpace(text)) {
+		List<Upload> uploads = await DownloadInboundMediaAsync(session, message, token);
+		if (string.IsNullOrWhiteSpace(text) && uploads.Count == 0) {
 			return;
 		}
 		string display = BuildDisplayName(from, user_id);
 		context.Inbound.AppendInbound(
-			conversation.Required("conversation_id"),
+			conversation_id,
 			ChannelType,
 			ChannelId,
 			user_id,
 			display,
 			text,
-			string.IsNullOrEmpty(message_id) ? null : $"{chat_id}:{message_id}");
+			string.IsNullOrEmpty(message_id) ? null : $"{chat_id}:{message_id}",
+			uploads);
+	}
+
+	private static async Task<List<Upload>> DownloadInboundMediaAsync(BotSession session, JsonObject message, CancellationToken token) {
+		const int MAX_MEDIA_BYTES = 15 * 1024 * 1024;
+		var uploads = new List<Upload>();
+		try {
+			if (message["photo"] is JsonArray { Count: > 0 } photos) {
+				JsonObject? largest = photos.OfType<JsonObject>().LastOrDefault();
+				string? file_id = largest?["file_id"]?.ToString();
+				if (!string.IsNullOrWhiteSpace(file_id)) {
+					(byte[] Data, string? ContentType)? downloaded = await session.DownloadFileAsync(file_id, MAX_MEDIA_BYTES, token);
+					if (downloaded is not null) {
+						uploads.Add(new Upload("telegram-photo.jpg", downloaded.Value.ContentType ?? "image/jpeg", downloaded.Value.Data));
+					}
+				}
+			}
+			if (message["document"] is JsonObject doc && doc["file_id"]?.ToString() is { Length: > 0 } doc_id) {
+				(byte[] Data, string? ContentType)? downloaded = await session.DownloadFileAsync(doc_id, MAX_MEDIA_BYTES, token);
+				if (downloaded is not null) {
+					string name = doc["file_name"]?.ToString() is { Length: > 0 } file_name ? file_name : "telegram-file.bin";
+					string mime = doc["mime_type"]?.ToString() ?? downloaded.Value.ContentType ?? "application/octet-stream";
+					uploads.Add(new Upload(name, mime, downloaded.Value.Data));
+				}
+			}
+		}
+		catch (OperationCanceledException) when (token.IsCancellationRequested) {
+			throw;
+		}
+		catch {
+			// Fallback gracefully to text placeholder when Telegram file download fails.
+		}
+		return uploads;
 	}
 
 	private static string BuildDisplayName(JsonObject from, string fallback) {

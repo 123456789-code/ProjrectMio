@@ -33,11 +33,18 @@ public sealed class ChatOrchestrator(Database db, RuntimeConfig config, QuotaSer
 	private readonly Dictionary<string, Lane> Lanes = [];
 	private readonly Dictionary<string, JsonObject> UnsentByConversation = [];
 	private readonly CancellationTokenSource Shutdown = new();
+	private string LastStage = "idle";
+	public DateTimeOffset StageSince { get; private set; } = db.Clock.GetUtcNow();
 	public TimeSpan ToolDrainTimeout { get; set; } = TimeSpan.FromSeconds(5);
 	public string Stage {
 		get {
 			lock (Sync) {
-				return !engine.Ready ? "offline" : Lanes.Values.FirstOrDefault(lane => lane.Active is not null)?.State ?? (ScopeTurns.Count > 0 ? "thinking" : "idle");
+				string current = !engine.Ready ? "offline" : Lanes.Values.FirstOrDefault(lane => lane.Active is not null)?.State ?? (ScopeTurns.Count > 0 ? "thinking" : "idle");
+				if (current != LastStage) {
+					LastStage = current;
+					StageSince = db.Clock.GetUtcNow();
+				}
+				return current;
 			}
 		}
 	}
@@ -201,7 +208,8 @@ public sealed class ChatOrchestrator(Database db, RuntimeConfig config, QuotaSer
 	private async Task<TurnContext> RunAsync(string conversation_id, JsonArray batch, JsonArray receipts, CancellationToken token, string kind = "chat", string? source = null) {
 		using SqlSession session = db.Open();
 		JsonObject conversation = session.One("SELECT * FROM conversations WHERE conversation_id=$p0", conversation_id)!;
-		var turn = new TurnContext(Database.Id(), conversation, batch, plugins, engine, sink) { SourceChannelOverride = source };
+		string speaker_role = ResolveSpeakerRole(session, conversation, batch, source);
+		var turn = new TurnContext(Database.Id(), conversation, batch, plugins, engine, sink) { SourceChannelOverride = source, SpeakerRole = speaker_role };
 		ScopeTurn entry;
 		lock (Sync) {
 			if (!ScopeTurns.TryGetValue(turn.Scope, out ScopeTurn? existing)) {
@@ -229,11 +237,22 @@ public sealed class ChatOrchestrator(Database db, RuntimeConfig config, QuotaSer
 		}
 	}
 
+	private static string ResolveSpeakerRole(SqlSession session, JsonObject conversation, JsonArray batch, string? source) {
+		if (source is not null || conversation.Optional("kind") == "owner_unified") {
+			return "owner";
+		}
+		string? person_id = batch.LastOrDefault()?.AsObject().Optional("sender_person_id") ?? conversation.Optional("owner_person_id");
+		if (person_id is null) {
+			return "guest";
+		}
+		return session.One("SELECT role FROM accounts WHERE person_id=$p0 AND disabled=0 ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'trusted' THEN 1 WHEN 'guest' THEN 2 ELSE 3 END LIMIT 1", person_id)?.Optional("role") ?? "guest";
+	}
+
 	/// <summary>执行单个模型回合：检查额度、组装输入、挂载工具回调并记录完整的 turn_trace。</summary>
 	private async Task<TurnContext> ExecuteAsync(SqlSession session, TurnContext turn, JsonArray receipts, string kind, CancellationToken token) {
 		string conversation_id = turn.ConversationId;
 		JsonArray batch = turn.Messages;
-		ToolDefinition[] tools = [.. plugins.Tools().Where(tool => tool.Enabled)];
+		ToolDefinition[] tools = [.. plugins.Tools().Where(tool => tool.Enabled && (turn.SpeakerRole != "guest" || tool.Name is not ("shell_exec" or "python_run")))];
 		session.Execute("INSERT INTO turn_traces(trace_id,conversation_id,isolation_scope_id,trigger_kind,started_at,engine_name,model_input_json,injected_memories_json,mounted_tools_json) VALUES($p0,$p1,$p2,$p6,$p3,$p4,'{}','[]',$p5)", turn.TraceId, conversation_id, turn.Scope, db.Now, engine.Name, JsonSerializer.Serialize(tools.Select(tool => tool.Name)), kind);
 		void Status(string state, string detail = "") {
 			lock (Sync) {

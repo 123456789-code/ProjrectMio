@@ -1,5 +1,6 @@
 ﻿using System.Collections.Concurrent;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -10,9 +11,16 @@ using Mio.Core.Engine;
 namespace Mio.Host;
 
 /// <summary>MCP 工具桥接器：让 DSH 子进程通过标准输入输出转调宿主的本机 /internal/mcp 工具接口。</summary>
-internal sealed class McpBridge(MioConfiguration settings, TraySecret secret) {
+internal sealed class McpBridge(MioConfiguration settings) {
 	private static readonly JsonSerializerOptions ProtocolJson = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+	private readonly byte[] Secret = Encoding.ASCII.GetBytes(Convert.ToHexString(RandomNumberGenerator.GetBytes(32)));
 	private readonly ConcurrentDictionary<string, TurnRequest> Turns = new();
+
+	private string SecretText => Encoding.ASCII.GetString(Secret);
+
+	private bool MatchesSecret(string supplied) {
+		return CryptographicOperations.FixedTimeEquals(Secret, Encoding.UTF8.GetBytes(supplied));
+	}
 
 	/// <summary>为指定回合生成传给 DSH 的 MCP 服务器启动配置。</summary>
 	public JsonObject Mount(TurnRequest turn) {
@@ -24,7 +32,7 @@ internal sealed class McpBridge(MioConfiguration settings, TraySecret secret) {
 			endpoint.Host = endpoint.Uri.HostNameType == UriHostNameType.IPv6 ? "::1" : "127.0.0.1";
 		}
 		return JsonSerializer.SerializeToNode(new { Name = "mio", Command = executable, Args = args, Env = new[] {
-			new { Name = "MIO_MCP_URL", Value = endpoint.Uri.AbsoluteUri }, new { Name = "MIO_MCP_TURN", Value = turn.TraceId }, new { Name = "MIO_MCP_SECRET", Value = secret.Text }
+			new { Name = "MIO_MCP_URL", Value = endpoint.Uri.AbsoluteUri }, new { Name = "MIO_MCP_TURN", Value = turn.TraceId }, new { Name = "MIO_MCP_SECRET", Value = SecretText }
 		} }, ProtocolJson)!.AsObject();
 	}
 
@@ -35,7 +43,7 @@ internal sealed class McpBridge(MioConfiguration settings, TraySecret secret) {
 	/// <summary>处理来自本地 mcp-bridge 子进程的 JSON-RPC 工具列表与调用请求。</summary>
 	public async Task<IResult> HandleAsync(HttpContext ctx) {
 		Access.RequireLocal(ctx);
-		if (!secret.Matches(ctx.Request.Headers["X-Mio-Tray-Secret"].ToString()) || !Turns.TryGetValue(ctx.Request.Headers["X-Mio-Turn"].ToString(), out TurnRequest? turn)) {
+		if (!MatchesSecret(ctx.Request.Headers["X-Mio-Mcp-Secret"].ToString()) || !Turns.TryGetValue(ctx.Request.Headers["X-Mio-Turn"].ToString(), out TurnRequest? turn)) {
 			throw DomainError.Forbidden();
 		}
 		JsonObject frame = await ctx.Request.ReadFromJsonAsync<JsonObject>(ctx.RequestAborted) ?? throw DomainError.Invalid("缺少 MCP 请求");
@@ -90,7 +98,7 @@ internal sealed class McpBridge(MioConfiguration settings, TraySecret secret) {
 		Console.InputEncoding = Encoding.UTF8;
 		Console.OutputEncoding = new UTF8Encoding(false);
 		using var client = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false }) { Timeout = Timeout.InfiniteTimeSpan };
-		client.DefaultRequestHeaders.Add("X-Mio-Tray-Secret", Environment.GetEnvironmentVariable("MIO_MCP_SECRET"));
+		client.DefaultRequestHeaders.Add("X-Mio-Mcp-Secret", Environment.GetEnvironmentVariable("MIO_MCP_SECRET"));
 		client.DefaultRequestHeaders.Add("X-Mio-Turn", Environment.GetEnvironmentVariable("MIO_MCP_TURN"));
 		while (await Console.In.ReadLineAsync() is string line) {
 			using var body = new StringContent(line, Encoding.UTF8, "application/json");

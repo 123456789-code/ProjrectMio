@@ -78,11 +78,16 @@ public sealed class MemoryConsolidator(Database db, IAgentEngine engine, QuotaSe
 					["episodes"] = existing_episodes
 				};
 				string ephemeral = "scope:consolidator:" + Database.Id();
+				string trace_id = Database.Id();
+				string? conversation_id = messages[0].Optional("conversation_id");
+				db.Write(writer => writer.Execute(
+					"INSERT INTO turn_traces(trace_id,conversation_id,isolation_scope_id,trigger_kind,started_at,engine_name,model_input_json,injected_memories_json,mounted_tools_json) VALUES($p0,$p1,$p2,'memory_consolidation',$p3,$p4,$p5,'[]','[]')",
+					trace_id, conversation_id, scope, db.Now, engine.Name, input.ToJsonString(TurnRequest.PromptJson)));
 				try {
 					TurnResult result;
 					try {
 						result = await engine.RunTurnAsync(new TurnRequest {
-							Scope = ephemeral, TraceId = Database.Id(), Tools = [], BuildInput = (_, _) => input,
+							Scope = ephemeral, TraceId = trace_id, Tools = [], BuildInput = (_, _) => input,
 							InvokeAsync = (_, _, _) => throw new InvalidOperationException()
 						}, token);
 					}
@@ -93,15 +98,20 @@ public sealed class MemoryConsolidator(Database db, IAgentEngine engine, QuotaSe
 					JsonObject output = JsonNode.Parse(UnwrapJson(result.Text))!.AsObject();
 					HashSet<string> ids = messages.Select(message => message.Required("message_id")).ToHashSet();
 					bool rotate = db.Write(writer => Save(writer, scope, output, ids));
+					db.Write(writer => writer.Execute(
+						"UPDATE turn_traces SET completed_at=$p1,output_messages_json=$p2,stop_reason=$p3 WHERE trace_id=$p0",
+						trace_id, db.Now, JsonSerializer.Serialize(new[] { result.Text }), result.StopReason));
 					if (rotate) {
 						await engine.RotateScopeAsync(scope, CancellationToken.None);
 					}
 					processed += ids.Count;
 				}
 				catch (OperationCanceledException) when (token.IsCancellationRequested) {
+					db.Write(writer => writer.Execute("UPDATE turn_traces SET completed_at=$p1,stop_reason='interrupted' WHERE trace_id=$p0", trace_id, db.Now));
 					throw;
 				}
 				catch (Exception error) {
+					db.Write(writer => writer.Execute("UPDATE turn_traces SET completed_at=$p1,stop_reason='error',error_message=$p2 WHERE trace_id=$p0", trace_id, db.Now, error.Message));
 					if (manual) {
 						manual_error = error;
 					}

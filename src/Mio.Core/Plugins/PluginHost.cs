@@ -79,6 +79,7 @@ public sealed class PluginHost(IEnumerable<IChannelPlugin> channels, IEnumerable
 	private readonly SemaphoreSlim Lifecycle = new(1);
 	private readonly IToolProvider[] Providers = [.. providers];
 
+	public IEnumerable<IChannelPlugin> AllChannels => Channels.Values;
 	public IEnumerable<IChannelPlugin> EnabledChannels => Channels.Values.Where(plugin => IsEnabled(plugin.ChannelId));
 
 	public IChannelPlugin Get(string id) {

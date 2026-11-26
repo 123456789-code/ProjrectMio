@@ -124,7 +124,7 @@ E:\code\ProjrectMio\
    - `preferred_name TEXT` (澪对对方的称呼，可留空自然形成)
    - `notes TEXT NOT NULL DEFAULT ''`
    - `preferred_channel TEXT NOT NULL DEFAULT 'web'`
-   - `sync_proactive_channels_json TEXT NOT NULL DEFAULT '["qq"]'` (主动联系/提醒时同步投递的外部通道类型列表)
+   - `sync_proactive_channels_json TEXT NOT NULL DEFAULT '[]'` (主动联系/提醒时同步投递的外部通道类型列表)
    - `daily_quota_override INTEGER` (`NULL`=按角色默认, `-1`=不限, `>=0`=具体次数)
    - `use_shared_pool INTEGER` (`NULL`=按角色默认, `0`/`1`)
    - `created_at TEXT NOT NULL`, `updated_at TEXT NOT NULL`
@@ -201,7 +201,8 @@ E:\code\ProjrectMio\
 8. **`persona_versions`（人格完整演化史）**
    - `version INTEGER PRIMARY KEY AUTOINCREMENT`
    - `body TEXT NOT NULL` (无硬性 16KB 截断，允许大幅修改)
-   - `editor_kind TEXT NOT NULL CHECK(editor_kind IN ('owner','mio','migration'))`
+   - `editor_kind TEXT NOT NULL CHECK(editor_kind IN ('root','owner','mio','migration'))`
+   - `editor_account_id TEXT REFERENCES accounts(account_id)`, `editor_username TEXT`
    - `reason TEXT NOT NULL`
    - `parent_version INTEGER`
    - `created_at TEXT NOT NULL`
@@ -280,8 +281,8 @@ E:\code\ProjrectMio\
 ### 6.2 后台异步整理（Memory Consolidator）
 
 - **触发条件**（`kv_config` 可热改）：同一隔离域有未整理消息（`consolidated = 0`）且满足以下任一条件：
-  1. 距最后一条消息静默满 `consolidation_idle_seconds`（默认 300 秒 / 5 分钟）；
-  2. 未整理消息条数达到 `consolidation_batch_size`（默认 12 条）。
+  1. 距最后一条消息静默满 `memory.idle_seconds`（默认 300 秒 / 5 分钟）；
+  2. 未整理消息条数达到 `memory.batch_size`（默认 12 条）。
 - **开销保护阀**（全部 WebUI 可见可调）：
   - `memory.consolidation_enabled`（默认 `true`，一键开关）；
   - `memory.daily_consolidation_cap`（默认 `20` 次/日，超限暂缓，次日自动继续）；
@@ -308,7 +309,7 @@ E:\code\ProjrectMio\
 
 - **全部参数热配置**（`kv_config`，彻底废除旧版硬编码）：
   - `initiative.enabled`（默认 `true`）
-  - `initiative.active_start_hour` / `active_end_hour`（默认 `9` – `23`，支持分钟级 `HH:mm`）
+  - `initiative.active_start` / `active_end`（默认 `"09:00"` – `"23:30"`，支持分钟级 `HH:mm`）
   - `initiative.min_interval_minutes` / `max_interval_minutes`（默认 `45` – `120` 分钟随机）
   - `initiative.min_idle_minutes`（默认 `10` 分钟，仅统计与 `owner` 的最近对话）
   - `initiative.unreplied_soft_limit`（默认 `2`：连续主动发给 `owner` 达 2 条未获回复时，进入温和冷却 `unreplied_cooldown_minutes` 默认 `240` 分钟，绝不永久拉黑；`owner` 一回话立刻清零）

@@ -16,6 +16,8 @@ public sealed class QQChannelPlugin : IChannelPlugin, IToolProvider {
 	public string DisplayName => "QQ (NapCat)";
 	public string Name => "qq";
 
+	private const int MAX_INBOUND_MEDIA_BYTES = 15 * 1024 * 1024;
+	private static readonly HttpClient MediaHttp = new() { Timeout = TimeSpan.FromSeconds(15) };
 	private readonly Lock Sync = new();
 	private CancellationTokenSource? Lifetime;
 	private Task Worker = Task.CompletedTask;
@@ -175,7 +177,7 @@ public sealed class QQChannelPlugin : IChannelPlugin, IToolProvider {
 					result.TrySetResult(data);
 				}
 				else if (Status.State == "connected" && data["post_type"]?.ToString() == "message" && data["self_id"]?.ToString() == bot && data["user_id"]?.ToString() is string user && user != bot) {
-					Append(context, data, user);
+					await AppendAsync(context, data, user, link.Closed.Token);
 				}
 			}
 		}
@@ -227,15 +229,18 @@ public sealed class QQChannelPlugin : IChannelPlugin, IToolProvider {
 		return string.Concat(parts);
 	}
 
-	/// <summary>把 OneBot11 消息事件路由到已绑定的私聊或已登记群聊会话。</summary>
-	private void Append(ChannelContext context, JsonObject data, string user) {
-		using SqlSession session = context.Database.Open();
-		JsonObject? conversation = data["message_type"]?.ToString() switch {
-			"private" => session.One("SELECT c.conversation_id FROM channel_bindings b JOIN conversations c ON c.owner_person_id=b.person_id WHERE b.channel_type=$p0 AND b.channel_instance_id IN ($p1,'default') AND b.external_user_id=$p2 AND b.active=1 AND c.kind IN ('private','owner_unified') ORDER BY (b.channel_instance_id=$p1) DESC, c.kind='owner_unified' DESC LIMIT 1", ChannelType, ChannelId, user),
-			"group" => session.One("SELECT conversation_id FROM conversations WHERE kind='group' AND channel_type=$p0 AND external_conversation_id=$p1", ChannelType, "group:" + data["group_id"]),
-			_ => null
-		};
-		if (conversation is null) {
+	/// <summary>把 OneBot11 消息事件路由到已绑定的私聊或已登记群聊会话，并尝试下载入站图片/文件附件。</summary>
+	private async Task AppendAsync(ChannelContext context, JsonObject data, string user, CancellationToken token) {
+		string? conversation_id;
+		using (SqlSession session = context.Database.Open()) {
+			JsonObject? conversation = data["message_type"]?.ToString() switch {
+				"private" => session.One("SELECT c.conversation_id FROM channel_bindings b JOIN conversations c ON c.owner_person_id=b.person_id WHERE b.channel_type=$p0 AND b.channel_instance_id IN ($p1,'default') AND b.external_user_id=$p2 AND b.active=1 AND c.kind IN ('private','owner_unified') ORDER BY (b.channel_instance_id=$p1) DESC, c.kind='owner_unified' DESC LIMIT 1", ChannelType, ChannelId, user),
+				"group" => session.One("SELECT conversation_id FROM conversations WHERE kind='group' AND channel_type=$p0 AND external_conversation_id=$p1", ChannelType, "group:" + data["group_id"]),
+				_ => null
+			};
+			conversation_id = conversation?.Required("conversation_id");
+		}
+		if (conversation_id is null) {
 			return;
 		}
 		string? display = data["sender"]?["card"]?.ToString();
@@ -243,10 +248,61 @@ public sealed class QQChannelPlugin : IChannelPlugin, IToolProvider {
 			display = data["sender"]?["nickname"]?.ToString();
 		}
 		string text = ExtractSegments(data["message"], data["raw_message"]);
-		if (string.IsNullOrWhiteSpace(text)) {
+		List<Upload> uploads = await DownloadInboundMediaAsync(data["message"], token);
+		if (string.IsNullOrWhiteSpace(text) && uploads.Count == 0) {
 			return;
 		}
-		context.Inbound.AppendInbound(conversation.Required("conversation_id"), ChannelType, ChannelId, user, string.IsNullOrWhiteSpace(display) ? user : display, text, data["message_id"]?.ToString());
+		context.Inbound.AppendInbound(conversation_id, ChannelType, ChannelId, user, string.IsNullOrWhiteSpace(display) ? user : display, text, data["message_id"]?.ToString(), uploads);
+	}
+
+	private static async Task<List<Upload>> DownloadInboundMediaAsync(JsonNode? message, CancellationToken token) {
+		var uploads = new List<Upload>();
+		if (message is not JsonArray segments) {
+			return uploads;
+		}
+		foreach (JsonNode? segment in segments) {
+			string? kind = segment?["type"]?.ToString();
+			if (kind is not ("image" or "file")) {
+				continue;
+			}
+			JsonObject? payload = segment?["data"] as JsonObject;
+			string? url = payload?["url"]?.ToString() ?? payload?["file"]?.ToString();
+			if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) || uri.Scheme is not ("http" or "https")) {
+				continue;
+			}
+			try {
+				using HttpResponseMessage response = await MediaHttp.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, token);
+				if (!response.IsSuccessStatusCode) {
+					continue;
+				}
+				if (response.Content.Headers.ContentLength is long len && len > MAX_INBOUND_MEDIA_BYTES) {
+					continue;
+				}
+				await using Stream stream = await response.Content.ReadAsStreamAsync(token);
+				using var buffer = new MemoryStream();
+				byte[] chunk = new byte[16 * 1024];
+				int read;
+				bool too_large = false;
+				while ((read = await stream.ReadAsync(chunk, token)) > 0) {
+					if (buffer.Length + read > MAX_INBOUND_MEDIA_BYTES) {
+						too_large = true;
+						break;
+					}
+					buffer.Write(chunk, 0, read);
+				}
+				if (too_large || buffer.Length == 0) {
+					continue;
+				}
+				string mime = response.Content.Headers.ContentType?.MediaType ?? (kind == "image" ? "image/jpeg" : "application/octet-stream");
+				string raw_name = payload?["name"]?.ToString() ?? Path.GetFileName(uri.AbsolutePath);
+				string name = string.IsNullOrWhiteSpace(raw_name) ? (kind == "image" ? "qq-image.jpg" : "qq-file.bin") : raw_name;
+				uploads.Add(new Upload(name, mime, buffer.ToArray()));
+			}
+			catch {
+				// Fallback gracefully to text placeholder when external media URL is unreachable.
+			}
+		}
+		return uploads;
 	}
 
 	public async Task StopAsync() {

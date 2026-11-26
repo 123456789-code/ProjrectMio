@@ -123,10 +123,39 @@ internal sealed class ChannelLifetime(PluginHost plugins, TraySecret secret, Soc
 	}
 }
 
-/// <summary>后台定时循环，每 5 秒驱动一次记忆整理检查和自主意识调度。</summary>
-internal sealed class BackgroundLoops(MemoryConsolidator memory, InitiativeScheduler initiative, TimeProvider clock, ILogger<BackgroundLoops> log) : BackgroundService {
+/// <summary>后台定时循环，每 5 秒驱动记忆整理、自主意识调度、通道状态变化广播与系统状态推送。</summary>
+internal sealed class BackgroundLoops(MemoryConsolidator memory, InitiativeScheduler initiative, PluginHost plugins, SocketHub hub, Database db, IAgentEngine engine, TimeProvider clock, ILogger<BackgroundLoops> log) : BackgroundService {
+	private readonly Dictionary<string, string> ChannelSnapshots = [];
+	private DateTimeOffset LastSystemBroadcast = DateTimeOffset.MinValue;
+
 	protected override Task ExecuteAsync(CancellationToken stopping_token) {
-		return Task.WhenAll(LoopAsync(memory.TickAsync, stopping_token), LoopAsync(initiative.TickAsync, stopping_token));
+		return Task.WhenAll(LoopAsync(memory.TickAsync, stopping_token), LoopAsync(initiative.TickAsync, stopping_token), LoopAsync(MonitorStatusAsync, stopping_token));
+	}
+
+	private Task MonitorStatusAsync(CancellationToken token) {
+		foreach (IChannelPlugin plugin in plugins.AllChannels) {
+			bool enabled = plugins.IsEnabled(plugin.ChannelId);
+			ChannelStatus current = plugin.GetStatus();
+			string state = enabled ? current.State : "disabled";
+			string signature = $"{enabled}|{state}|{current.Detail}|{current.LastError}";
+			if (ChannelSnapshots.TryGetValue(plugin.ChannelId, out string? previous) && previous != signature) {
+				hub.Publish("channel.status", plugins.Describe(plugin), user => !user.IsInRole("guest"));
+			}
+			ChannelSnapshots[plugin.ChannelId] = signature;
+		}
+		DateTimeOffset now = clock.GetUtcNow();
+		if (now - LastSystemBroadcast >= TimeSpan.FromSeconds(30)) {
+			LastSystemBroadcast = now;
+			using Process process = Process.GetCurrentProcess();
+			using SqlSession session = db.Open();
+			long pending_deliveries = session.Count("SELECT count(*) FROM deliveries WHERE status='queued'");
+			hub.Publish("system.status", new {
+				HostUptimeSec = (long)(DateTime.UtcNow - process.StartTime.ToUniversalTime()).TotalSeconds,
+				KernelReady = engine.Ready,
+				PendingDeliveries = pending_deliveries
+			}, user => !user.IsInRole("guest"));
+		}
+		return Task.CompletedTask;
 	}
 
 	private async Task LoopAsync(Func<CancellationToken, Task> tick, CancellationToken token) {
