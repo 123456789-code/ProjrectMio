@@ -18,11 +18,18 @@ public sealed class QQChannelPlugin : IChannelPlugin, IToolProvider {
 
 	private const int MAX_INBOUND_MEDIA_BYTES = 15 * 1024 * 1024;
 	private static readonly HttpClient MediaHttp = new() { Timeout = TimeSpan.FromSeconds(15) };
+	private static readonly HashSet<string> DefaultAllowedActions = new([
+		"get_status", "get_login_info", "get_group_info", "get_group_list",
+		"get_group_member_info", "get_group_member_list", "get_friend_list", "get_stranger_info",
+		"get_msg", "send_like", "set_msg_emoji_like", "send_poke", "group_poke", "friend_poke"
+	], StringComparer.Ordinal);
 	private readonly Lock Sync = new();
 	private CancellationTokenSource? Lifetime;
 	private Task Worker = Task.CompletedTask;
 	private Connection? Current;
 	private volatile ChannelStatus Status = new("offline", "");
+	private volatile IBlobStore? Blobs;
+	private volatile HashSet<string> AllowedActions = DefaultAllowedActions;
 
 	/// <summary>单次 WebSocket 连接封装，通过 echo 字段匹配 OneBot11 请求与异步响应。</summary>
 	private sealed class Connection : IDisposable {
@@ -84,7 +91,16 @@ public sealed class QQChannelPlugin : IChannelPlugin, IToolProvider {
 
 	public Task StartAsync(ChannelContext context, CancellationToken cancellation_token) {
 		cancellation_token.ThrowIfCancellationRequested();
-		BlobRoot = Path.Combine(context.Database.DirectoryPath, "attachments");
+		Blobs = context.Blobs;
+		if (context.Settings["QQ"]?["AllowedActions"] is JsonArray custom_actions) {
+			var set = new HashSet<string>(DefaultAllowedActions, StringComparer.Ordinal);
+			foreach (JsonNode? item in custom_actions) {
+				if (item?.ToString() is { Length: > 0 } action_name) {
+					set.Add(action_name);
+				}
+			}
+			AllowedActions = set;
+		}
 		lock (Sync) {
 			if (Lifetime is null) {
 				Lifetime = new();
@@ -231,15 +247,11 @@ public sealed class QQChannelPlugin : IChannelPlugin, IToolProvider {
 
 	/// <summary>把 OneBot11 消息事件路由到已绑定的私聊或已登记群聊会话，并尝试下载入站图片/文件附件。</summary>
 	private async Task AppendAsync(ChannelContext context, JsonObject data, string user, CancellationToken token) {
-		string? conversation_id;
-		using (SqlSession session = context.Database.Open()) {
-			JsonObject? conversation = data["message_type"]?.ToString() switch {
-				"private" => session.One("SELECT c.conversation_id FROM channel_bindings b JOIN conversations c ON c.owner_person_id=b.person_id WHERE b.channel_type=$p0 AND b.channel_instance_id IN ($p1,'default') AND b.external_user_id=$p2 AND b.active=1 AND c.kind IN ('private','owner_unified') ORDER BY (b.channel_instance_id=$p1) DESC, c.kind='owner_unified' DESC LIMIT 1", ChannelType, ChannelId, user),
-				"group" => session.One("SELECT conversation_id FROM conversations WHERE kind='group' AND channel_type=$p0 AND external_conversation_id=$p1", ChannelType, "group:" + data["group_id"]),
-				_ => null
-			};
-			conversation_id = conversation?.Required("conversation_id");
-		}
+		string? conversation_id = data["message_type"]?.ToString() switch {
+			"private" => context.Router.ResolvePrivate(ChannelType, ChannelId, user),
+			"group" => data["group_id"]?.ToString() is { Length: > 0 } gid ? context.Router.ResolveGroup(ChannelType, gid) : null,
+			_ => null
+		};
 		if (conversation_id is null) {
 			return;
 		}
@@ -346,8 +358,6 @@ public sealed class QQChannelPlugin : IChannelPlugin, IToolProvider {
 		return reply["status"]?.ToString() == "ok" && reply["retcode"]?.ToString() == "0";
 	}
 
-	private volatile string? BlobRoot;
-
 	/// <summary>发送文字与图片附件到指定 QQ 私聊或群聊，并返回投递回执。</summary>
 	public async Task<DeliveryReceipt> SendAsync(OutboundMessage message, CancellationToken cancellation_token) {
 		Connection? link = Active();
@@ -366,10 +376,10 @@ public sealed class QQChannelPlugin : IChannelPlugin, IToolProvider {
 			if (!string.IsNullOrEmpty(message.Text)) {
 				segments.Add(new JsonObject { ["type"] = "text", ["data"] = new JsonObject { ["text"] = message.Text } });
 			}
-			string? root = BlobRoot;
-			if (root is not null) {
+			IBlobStore? blobs = Blobs;
+			if (blobs is not null) {
 				foreach (Attachment att in message.Attachments.Where(item => item.Kind == "image" && item.StoragePath is not null)) {
-					string file = Path.Combine(root, att.StoragePath!);
+					string file = blobs.ResolvePath(att.StoragePath!);
 					if (File.Exists(file)) {
 						string b64 = Convert.ToBase64String(await File.ReadAllBytesAsync(file, cancellation_token));
 						segments.Add(new JsonObject { ["type"] = "image", ["data"] = new JsonObject { ["file"] = "base64://" + b64 } });
@@ -396,11 +406,16 @@ public sealed class QQChannelPlugin : IChannelPlugin, IToolProvider {
 	}
 
 	public IReadOnlyList<ToolDefinition> GetTools() {
-		return [new() { Name = "qq_call", Provider = Name, Category = "channel", Description = "调用 OneBot11 动作", InputSchema = JsonNode.Parse("""{"type":"object","properties":{"action":{"type":"string"},"parameters":{"type":"object"}},"required":["action","parameters"]}""")!.AsObject() }];
+		return [new() { Name = "qq_call", Provider = Name, Category = "channel", Description = "调用白名单内的 OneBot11 安全动作", InputSchema = JsonNode.Parse("""{"type":"object","properties":{"action":{"type":"string"},"parameters":{"type":"object"}},"required":["action","parameters"]}""")!.AsObject(), DeniedRoles = ["guest"] }];
 	}
 
 	public async Task<JsonNode?> InvokeAsync(string name, JsonObject arguments, CancellationToken cancellation_token) {
+		string action = arguments.Required("action");
+		if (!AllowedActions.Contains(action)) {
+			throw new DomainError(403, "FORBIDDEN", $"OneBot11 动作 {action} 不在安全白名单内");
+		}
 		Connection link = Active() ?? throw new InvalidOperationException("通道离线");
-		return await link.CallAsync(arguments.Required("action"), arguments["parameters"]!.AsObject(), cancellation_token);
+		JsonObject parameters = arguments["parameters"]?.AsObject() ?? new JsonObject();
+		return await link.CallAsync(action, parameters, cancellation_token);
 	}
 }

@@ -43,7 +43,7 @@ internal sealed class McpBridge(MioConfiguration settings) {
 	/// <summary>处理来自本地 mcp-bridge 子进程的 JSON-RPC 工具列表与调用请求。</summary>
 	public async Task<IResult> HandleAsync(HttpContext ctx) {
 		Access.RequireLocal(ctx);
-		if (!MatchesSecret(ctx.Request.Headers["X-Mio-Mcp-Secret"].ToString()) || !Turns.TryGetValue(ctx.Request.Headers["X-Mio-Turn"].ToString(), out TurnRequest? turn)) {
+		if (!MatchesSecret(ctx.Request.Headers[HostContract.MCP_SECRET_HEADER].ToString()) || !Turns.TryGetValue(ctx.Request.Headers[HostContract.MCP_TURN_HEADER].ToString(), out TurnRequest? turn)) {
 			throw DomainError.Forbidden();
 		}
 		JsonObject frame = await ctx.Request.ReadFromJsonAsync<JsonObject>(ctx.RequestAborted) ?? throw DomainError.Invalid("缺少 MCP 请求");
@@ -51,40 +51,37 @@ internal sealed class McpBridge(MioConfiguration settings) {
 			return Results.NoContent();
 		}
 		JsonObject reply = new() { ["jsonrpc"] = "2.0", ["id"] = frame["id"]!.DeepClone() };
-		switch (frame.Optional("method")) {
-		case "initialize":
-			reply["result"] = new JsonObject { ["protocolVersion"] = frame["params"]?["protocolVersion"]?.DeepClone() ?? "2024-11-05", ["capabilities"] = new JsonObject { ["tools"] = new JsonObject() }, ["serverInfo"] = new JsonObject { ["name"] = "mio", ["version"] = "2" } };
-			break;
-		case "ping":
-			reply["result"] = new JsonObject();
-			break;
-		case "tools/list":
-			reply["result"] = new JsonObject { ["tools"] = JsonSerializer.SerializeToNode(turn.Tools.Select(tool => new { tool.Name, tool.Description, tool.InputSchema }), ProtocolJson) };
-			break;
-		case "tools/call":
-			JsonObject parameters = frame["params"]!.AsObject();
-			JsonNode? value = await turn.InvokeAsync(parameters.Required("name"), parameters["arguments"]?.AsObject() ?? [], ctx.RequestAborted);
-			var contents = new JsonArray();
-			if (value is JsonObject image && image.Optional("type") == "image" && image["mimeType"] is not null && image["data"] is not null) {
-				contents.Add(new JsonObject { ["type"] = "image", ["mimeType"] = image["mimeType"]!.DeepClone(), ["data"] = image["data"]!.DeepClone() });
-				var meta = new JsonObject();
-				foreach ((string key, JsonNode? item) in image) {
-					if (key is not ("type" or "mimeType" or "data") && item is not null) {
-						meta[key] = item.DeepClone();
-					}
+		try {
+			switch (frame.Optional("method")) {
+			case "initialize":
+				reply["result"] = new JsonObject { ["protocolVersion"] = frame["params"]?["protocolVersion"]?.DeepClone() ?? "2024-11-05", ["capabilities"] = new JsonObject { ["tools"] = new JsonObject() }, ["serverInfo"] = new JsonObject { ["name"] = "mio", ["version"] = "2" } };
+				break;
+			case "ping":
+				reply["result"] = new JsonObject();
+				break;
+			case "tools/list":
+				reply["result"] = new JsonObject { ["tools"] = JsonSerializer.SerializeToNode(turn.Tools.Select(tool => new { tool.Name, tool.Description, tool.InputSchema }), ProtocolJson) };
+				break;
+			case "tools/call": {
+				if (frame["params"] is not JsonObject parameters) {
+					reply["error"] = new JsonObject { ["code"] = -32602, ["message"] = "Invalid params" };
+					break;
 				}
-				if (meta.Count > 0) {
-					contents.Add(new JsonObject { ["type"] = "text", ["text"] = meta.ToJsonString(TurnRequest.PromptJson) });
-				}
+				JsonObject arguments = parameters["arguments"] is JsonObject args ? args : new JsonObject();
+				JsonNode? value = await turn.InvokeAsync(parameters.Required("name"), arguments, ctx.RequestAborted);
+				reply["result"] = new JsonObject { ["content"] = ToolResultHelper.ToMcpContents(value), ["isError"] = value is JsonObject obj && obj.ContainsKey("error") };
+				break;
 			}
-			else {
-				contents.Add(new JsonObject { ["type"] = "text", ["text"] = value?.ToJsonString(TurnRequest.PromptJson) ?? "null" });
+			default:
+				reply["error"] = new JsonObject { ["code"] = -32601, ["message"] = "Method not found" };
+				break;
 			}
-			reply["result"] = new JsonObject { ["content"] = contents, ["isError"] = value is JsonObject obj && obj.ContainsKey("error") };
-			break;
-		default:
-			reply["error"] = new JsonObject { ["code"] = -32601, ["message"] = "Method not found" };
-			break;
+		}
+		catch (OperationCanceledException) when (ctx.RequestAborted.IsCancellationRequested) {
+			throw;
+		}
+		catch (Exception error) {
+			reply["error"] = new JsonObject { ["code"] = -32603, ["message"] = error.Message };
 		}
 		return Results.Json(reply);
 	}
@@ -98,9 +95,12 @@ internal sealed class McpBridge(MioConfiguration settings) {
 		Console.InputEncoding = Encoding.UTF8;
 		Console.OutputEncoding = new UTF8Encoding(false);
 		using var client = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false }) { Timeout = Timeout.InfiniteTimeSpan };
-		client.DefaultRequestHeaders.Add("X-Mio-Mcp-Secret", Environment.GetEnvironmentVariable("MIO_MCP_SECRET"));
-		client.DefaultRequestHeaders.Add("X-Mio-Turn", Environment.GetEnvironmentVariable("MIO_MCP_TURN"));
+		client.DefaultRequestHeaders.Add(HostContract.MCP_SECRET_HEADER, Environment.GetEnvironmentVariable("MIO_MCP_SECRET"));
+		client.DefaultRequestHeaders.Add(HostContract.MCP_TURN_HEADER, Environment.GetEnvironmentVariable("MIO_MCP_TURN"));
 		while (await Console.In.ReadLineAsync() is string line) {
+			if (string.IsNullOrWhiteSpace(line)) {
+				continue;
+			}
 			using var body = new StringContent(line, Encoding.UTF8, "application/json");
 			using HttpResponseMessage response = await client.PostAsync(endpoint, body);
 			response.EnsureSuccessStatusCode();

@@ -5,10 +5,45 @@ using Mio.Core.Storage;
 
 namespace Mio.Core.Plugins;
 
-/// <summary>传给通道插件的运行上下文，提供数据库访问、入站消息写入和通道配置。</summary>
+/// <summary>外部入站会话路由器，避免各个通道插件重复编写核心表 SQL。</summary>
+public interface IConversationRouter {
+	string? ResolvePrivate(string channel_type, string channel_instance_id, string external_user_id);
+	string? ResolveGroup(string channel_type, string external_group_id);
+}
+
+/// <summary>附件物理存储抽象，避免插件与控制层硬编码 attachments 路径。</summary>
+public interface IBlobStore {
+	string ResolvePath(string storage_path);
+}
+
+internal sealed class SqliteConversationRouter(Database database) : IConversationRouter {
+	public string? ResolvePrivate(string channel_type, string channel_instance_id, string external_user_id) {
+		using SqlSession session = database.Open();
+		return session.One(
+			"SELECT c.conversation_id FROM channel_bindings b JOIN conversations c ON c.owner_person_id=b.person_id WHERE b.channel_type=$p0 AND b.channel_instance_id IN ($p1,$p3) AND b.external_user_id=$p2 AND b.active=1 AND c.kind IN ('private','owner_unified') ORDER BY (b.channel_instance_id=$p1) DESC, c.kind='owner_unified' DESC LIMIT 1",
+			channel_type, channel_instance_id, external_user_id, HostContract.DEFAULT_CHANNEL_INSTANCE)?.Required("conversation_id");
+	}
+
+	public string? ResolveGroup(string channel_type, string external_group_id) {
+		using SqlSession session = database.Open();
+		return session.One(
+			"SELECT conversation_id FROM conversations WHERE kind='group' AND channel_type=$p0 AND external_conversation_id=$p1",
+			channel_type, "group:" + external_group_id)?.Required("conversation_id");
+	}
+}
+
+internal sealed class LocalBlobStore(ChatRepository repository) : IBlobStore {
+	public string ResolvePath(string storage_path) {
+		return repository.BlobPath(storage_path);
+	}
+}
+
+/// <summary>传给通道插件的运行上下文，提供数据库访问、会话路由、附件存储、入站写入与通道配置。</summary>
 public sealed class ChannelContext(Database database, JsonObject settings) {
 	public Database Database { get; } = database;
 	public ChatRepository Inbound { get; } = new(database);
+	public IConversationRouter Router { get; } = new SqliteConversationRouter(database);
+	public IBlobStore Blobs { get; } = new LocalBlobStore(new ChatRepository(database));
 	public JsonObject Settings { get; } = settings;
 }
 
@@ -47,6 +82,11 @@ public interface IChannelPlugin {
 			return string.IsNullOrEmpty(ChannelType) ? ChannelId : char.ToUpperInvariant(ChannelType[0]) + ChannelType[1..];
 		}
 	}
+	bool SupportsMessaging {
+		get {
+			return true;
+		}
+	}
 	Task StartAsync(ChannelContext context, CancellationToken cancellation_token);
 	Task StopAsync();
 	Task<DeliveryReceipt> SendAsync(OutboundMessage message, CancellationToken cancellation_token);
@@ -62,6 +102,7 @@ public sealed class ToolDefinition {
 	public required string Description { get; init; }
 	public required JsonObject InputSchema { get; init; }
 	public IReadOnlyList<string> Constraints { get; init; } = [];
+	public IReadOnlyList<string> DeniedRoles { get; init; } = [];
 	public bool Enabled { get; init; } = true;
 }
 
@@ -80,7 +121,7 @@ public sealed class PluginHost(IEnumerable<IChannelPlugin> channels, IEnumerable
 	private readonly IToolProvider[] Providers = [.. providers];
 
 	public IEnumerable<IChannelPlugin> AllChannels => Channels.Values;
-	public IEnumerable<IChannelPlugin> EnabledChannels => Channels.Values.Where(plugin => IsEnabled(plugin.ChannelId));
+	public IEnumerable<IChannelPlugin> EnabledChannels => Channels.Values.Where(plugin => plugin.SupportsMessaging && IsEnabled(plugin.ChannelId));
 
 	public IChannelPlugin Get(string id) {
 		return Channels.GetValueOrDefault(id) ?? throw DomainError.Missing();
@@ -105,13 +146,29 @@ public sealed class PluginHost(IEnumerable<IChannelPlugin> channels, IEnumerable
 		return Providers.Where(provider => provider is not IChannelPlugin).Concat(extensions).Where(provider => (bool?)settings[provider.Name] ?? true);
 	}
 
-	public IEnumerable<ToolDefinition> Tools() {
-		return AvailableProviders().SelectMany(provider => provider.GetTools());
+	public IEnumerable<ToolDefinition> Tools(string? role = null) {
+		return AvailableProviders().SelectMany(provider => provider.GetTools())
+			.Where(tool => role is null || !tool.DeniedRoles.Contains(role, StringComparer.Ordinal));
 	}
 
-	/// <summary>按名称路由并执行当前已启用的工具。</summary>
-	public Task<JsonNode?> InvokeAsync(string name, JsonObject arguments, CancellationToken cancellation_token) {
-		IToolProvider provider = AvailableProviders().SingleOrDefault(candidate => candidate.GetTools().Any(tool => tool.Name == name && tool.Enabled)) ?? throw DomainError.Missing();
+	/// <summary>按名称路由并执行当前已启用的工具，并统一校验工具声明的角色限制。</summary>
+	public Task<JsonNode?> InvokeAsync(string name, JsonObject arguments, CancellationToken cancellation_token, string? role = null) {
+		IToolProvider? provider = null;
+		ToolDefinition? matched = null;
+		foreach (IToolProvider candidate in AvailableProviders()) {
+			ToolDefinition? tool = candidate.GetTools().FirstOrDefault(item => item.Name == name && item.Enabled);
+			if (tool is not null) {
+				provider = candidate;
+				matched = tool;
+				break;
+			}
+		}
+		if (provider is null || matched is null) {
+			throw DomainError.Missing();
+		}
+		if (role is not null && matched.DeniedRoles.Contains(role, StringComparer.Ordinal)) {
+			throw new DomainError(403, "FORBIDDEN", $"当前角色禁止调用工具 {name}");
+		}
 		return provider.InvokeAsync(name, arguments, cancellation_token);
 	}
 

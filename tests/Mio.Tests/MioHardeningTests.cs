@@ -765,5 +765,23 @@ public sealed class MioHardeningTests {
 		}
 		HttpResponseMessage throttled = await attacker.PostAsJsonAsync("/api/auth/login", new { Username = "owner", Password = "wrong-password" });
 		Assert.Equal(HttpStatusCode.TooManyRequests, throttled.StatusCode);
+
+		// 7. Public /healthz endpoint responds 200 OK.
+		(await attacker.GetAsync(HostContract.HEALTH_PATH)).EnsureSuccessStatusCode();
+
+		// 8. Non-owner contacts_list strips private notes and external bindings of other persons.
+		host.Services.GetRequiredService<RuntimeConfig>().Patch(new JsonObject { ["quotas"] = new JsonObject { ["guest_shared_pool_daily"] = 50 } });
+		JsonNode? guest_contacts = null;
+		engine.Scripts.Enqueue(async (request, _, token) => {
+			guest_contacts = await request.InvokeAsync("contacts_list", new JsonObject(), token);
+			return new("", "end_turn");
+		});
+		string owner_id = session.One("SELECT person_id FROM accounts WHERE role='owner'")!.Required("person_id");
+		session.Execute("UPDATE persons SET notes='绝密私人备注' WHERE person_id=$p0", owner_id);
+		int before_traces = (int)session.Count("SELECT count(*) FROM turn_traces");
+		(await guest.PostAsJsonAsync($"/api/conversations/{guest_conv}/messages", new { ClientMsgId = Database.Id(), Text = "查联系人" }, Database.Json)).EnsureSuccessStatusCode();
+		await WaitTracesAsync(host, before_traces + 1);
+		Assert.NotNull(guest_contacts);
+		Assert.DoesNotContain("绝密私人备注", guest_contacts!.ToJsonString(TurnRequest.PromptJson));
 	}
 }

@@ -11,10 +11,11 @@ namespace Mio.Core.Tools;
 /// <summary>工具提供方抽象基类，内置简洁的参数 Schema 定义辅助方法。</summary>
 public abstract class ToolProvider : IToolProvider {
 	public abstract string Name { get; }
+	public virtual string Category => "utility";
 	public abstract IReadOnlyList<ToolDefinition> GetTools();
 	public abstract Task<JsonNode?> InvokeAsync(string name, JsonObject arguments, CancellationToken cancellation_token);
 
-	protected ToolDefinition Define(string name, string description, string fields = "") {
+	protected ToolDefinition Define(string name, string description, string fields = "", IReadOnlyList<string>? denied_roles = null) {
 		var properties = new JsonObject();
 		var required = new JsonArray();
 		foreach (string field in fields.Split(' ', StringSplitOptions.RemoveEmptyEntries)) {
@@ -24,7 +25,14 @@ public abstract class ToolProvider : IToolProvider {
 				required.Add(key);
 			}
 		}
-		return new() { Name = name, Category = Name == "mio-core" ? "host_native" : "utility", Provider = Name, Description = description, InputSchema = new JsonObject { ["type"] = "object", ["properties"] = properties, ["required"] = required } };
+		return new() {
+			Name = name,
+			Category = Category,
+			Provider = Name,
+			Description = description,
+			InputSchema = new JsonObject { ["type"] = "object", ["properties"] = properties, ["required"] = required },
+			DeniedRoles = denied_roles ?? []
+		};
 	}
 }
 
@@ -32,6 +40,7 @@ public abstract class ToolProvider : IToolProvider {
 public sealed class HostNativeToolProvider(Database db, ChatRepository chat, RuntimeConfig config, ContextBuilder builder, MioConfiguration settings, TimeZoneInfo zone, AuditService audit) : ToolProvider {
 	private const long MAX_INLINE_IMAGE_BYTES = 10 * 1024 * 1024;
 	public override string Name => "mio-core";
+	public override string Category => "host_native";
 	public override IReadOnlyList<ToolDefinition> GetTools() {
 		return [
 			Define("send_message", "向当前会话或指定收件人发送消息", "text recipient? channel_override?"),
@@ -40,10 +49,10 @@ public sealed class HostNativeToolProvider(Database db, ChatRepository chat, Run
 			Define("history_search", "检索历史档案（在主人主线中支持跨会话检索，非主人场合仅限当前隔离域）", "query conversation_id? person_id? limit?"), Define("history_read", "按时间翻阅历史（在主人主线中可翻阅其他会话，非主人场合仅限当前隔离域）", "conversation_id before_message_id? limit?"),
 			Define("memory_recall", "回想经历与事实（包含公共记忆；在主人主线中支持跨会话检索并可按 person_id 或 scope 筛选）", "query? limit? person_id? scope?"),
 			Define("fact_commit", "维护事实：upsert、supersede、disable；在主人主线中可用 scope（current/global/person:<id>）或 person_id 写入跨会话/人物专属记忆", "action fact_id? category? subject? body? valid_until? scope? person_id?"),
-			Define("persona_update", "修改人格：patch 替换 find，replace 重写全文", "mode find? body reason"), Define("thought_note", "更新短便签，空正文清除", "body"),
+			Define("persona_update", "修改人格：patch 替换 find，replace 重写全文", "mode find? body reason", denied_roles: ["guest"]), Define("thought_note", "更新短便签，空正文清除", "body"),
 			Define("poi_manage", "管理兴趣点：list、upsert、status、delete", "action poi_id? title? description? status? notes? priority?"),
 			Define("schedule_wake", "管理提醒：create、cancel、list", "action reminder_id? at? topic? purpose? target_person_id?"),
-			Define("quiet_until", "设置静音截止时间或 clear", "at"), Define("runtime_status", "查看当前运行状态"), Define("persona_reference_image", "查看角色设定图"),
+			Define("quiet_until", "设置静音截止时间或 clear", "at", denied_roles: ["guest"]), Define("runtime_status", "查看当前运行状态"), Define("persona_reference_image", "查看角色设定图"),
 			Define("attachment_read", "读取当前隔离域内的聊天附件（图片直接返回图像，其他文件拷入领地返回路径）", "attachment_id")
 		];
 	}
@@ -58,7 +67,7 @@ public sealed class HostNativeToolProvider(Database db, ChatRepository chat, Run
 		TurnContext turn = TurnContext.Current;
 		using SqlSession session = db.Open();
 		string? action = arguments.Optional("action");
-		int limit = arguments.Number("limit") ?? 20;
+		int limit = Math.Clamp(arguments.Number("limit") ?? 20, 1, 200);
 		string query = arguments.Optional("query") ?? "";
 		switch (name) {
 		case "send_message":
@@ -66,8 +75,16 @@ public sealed class HostNativeToolProvider(Database db, ChatRepository chat, Run
 		case "contacts_list":
 		case "contacts_get":
 			string? person = name == "contacts_get" ? arguments.Required("person_id") : null;
-			List<JsonObject> contacts = session.Rows("SELECT * FROM persons WHERE ($p0 IS NULL OR person_id=$p0) AND instr(display_name||' '||coalesce(preferred_name,'')||' '||coalesce(notes,''),$p1)>0", person, query);
+			bool owner_scope = IsolationScope.IsOwner(turn.Scope);
+			string? current_owner = turn.Conversation.Optional("owner_person_id");
+			List<JsonObject> contacts = owner_scope
+				? session.Rows("SELECT * FROM persons WHERE ($p0 IS NULL OR person_id=$p0) AND instr(display_name||' '||coalesce(preferred_name,'')||' '||coalesce(notes,''),$p1)>0", person, query)
+				: session.Rows("SELECT person_id,display_name,preferred_name,preferred_channel FROM persons WHERE ($p0 IS NULL OR person_id=$p0) AND instr(display_name||' '||coalesce(preferred_name,''),$p1)>0", person, query);
 			foreach (JsonObject contact in contacts) {
+				bool allow_detail = owner_scope || (current_owner is not null && contact.Optional("person_id") == current_owner);
+				if (!allow_detail) {
+					continue;
+				}
 				List<JsonObject> bindings = session.Rows("SELECT channel_type,channel_instance_id,external_user_id FROM channel_bindings WHERE person_id=$p0 AND active=1", contact["person_id"]);
 				foreach (JsonObject binding in bindings) {
 					string resolved = ResolveChannelInstance(turn.Plugins, binding.Required("channel_type"), binding.Required("channel_instance_id"));
@@ -126,7 +143,7 @@ public sealed class HostNativeToolProvider(Database db, ChatRepository chat, Run
 		}
 		case "fact_commit": {
 			(string target_scope, string? subject_person_id) = ResolveFactScope(turn, session, arguments);
-			JsonObject fact = db.Write(writer => CommitFact(db, writer, target_scope, arguments, subject_person_id));
+			JsonObject fact = db.Write(writer => MemoryRepository.CommitFact(db, writer, target_scope, arguments, subject_person_id));
 			if (action is "disable" or "supersede") {
 				await turn.Engine.RotateScopeAsync(target_scope == ContextBuilder.GLOBAL_SCOPE ? turn.Scope : target_scope, cancellation_token);
 			}
@@ -333,47 +350,23 @@ public sealed class HostNativeToolProvider(Database db, ChatRepository chat, Run
 			return (owner_person ? "scope:owner" : "scope:person:" + requested_person, requested_person);
 		}
 		string normalized = requested_scope!.Trim();
-		if (normalized is "current" or "owner" or "scope:owner") {
-			return ("scope:owner", null);
+		if (normalized is "current" or "owner" or IsolationScope.OWNER) {
+			return (IsolationScope.OWNER, null);
 		}
-		if (normalized is "global" or ContextBuilder.GLOBAL_SCOPE) {
-			return (ContextBuilder.GLOBAL_SCOPE, null);
+		if (normalized is "global" or IsolationScope.GLOBAL) {
+			return (IsolationScope.GLOBAL, null);
 		}
-		if (normalized.StartsWith("person:", StringComparison.Ordinal) || normalized.StartsWith("scope:person:", StringComparison.Ordinal)) {
-			string pid = normalized.StartsWith("scope:person:", StringComparison.Ordinal) ? normalized[13..] : normalized[7..];
+		if (IsolationScope.TryExtractPersonId(normalized, out string pid)) {
 			if (session.Count("SELECT count(*) FROM persons WHERE person_id=$p0", pid) == 0) {
 				throw DomainError.Missing();
 			}
-			bool owner_person = session.Count("SELECT count(*) FROM conversations WHERE conversation_id='conv:owner' AND owner_person_id=$p0", pid) > 0;
-			return (owner_person ? "scope:owner" : "scope:person:" + pid, pid);
+			bool owner_person = session.Count("SELECT count(*) FROM conversations WHERE conversation_id=$p1 AND owner_person_id=$p0", pid, IsolationScope.OWNER_CONVERSATION) > 0;
+			return (owner_person ? IsolationScope.OWNER : IsolationScope.ForPerson(pid), pid);
 		}
 		if (normalized.StartsWith("scope:", StringComparison.Ordinal)) {
 			return (normalized, null);
 		}
 		throw DomainError.Invalid("无效的目标作用域");
-	}
-
-	internal static JsonObject CommitFact(Database db, SqlSession session, string scope, JsonObject args, string? subject_person_id = null) {
-		string action = args.Required("action");
-		string id = args.Optional("fact_id") ?? Database.Id();
-		JsonObject? previous = session.One("SELECT * FROM memory_facts WHERE fact_id=$p0 AND audience_scope=$p1", id, scope);
-		if (action is "disable" or "supersede") {
-			JsonObject old = session.One("UPDATE memory_facts SET state=$p2,updated_at=$p3 WHERE fact_id=$p0 AND audience_scope=$p1 AND state='active' RETURNING *", id, scope, action == "disable" ? "disabled" : "superseded", db.Now) ?? throw DomainError.Missing();
-			if (action == "disable") {
-				return old;
-			}
-			id = Database.Id();
-		}
-		else if (action != "upsert") {
-			throw DomainError.Invalid("未知事实操作");
-		}
-		string? resolved_person = subject_person_id ?? previous?.Optional("subject_person_id");
-		return session.One("""
-			INSERT INTO memory_facts(fact_id,audience_scope,subject_person_id,category,subject,body,state,valid_from,valid_until,created_at,updated_at,version,supersedes_fact_id)
-			VALUES($p0,$p1,$p9,$p2,$p3,$p4,'active',$p5,$p6,$p5,$p5,$p7,$p8)
-			ON CONFLICT(fact_id) DO UPDATE SET subject_person_id=coalesce(excluded.subject_person_id,memory_facts.subject_person_id),category=excluded.category,subject=excluded.subject,body=excluded.body,valid_until=excluded.valid_until,updated_at=excluded.updated_at,version=memory_facts.version+1
-			WHERE memory_facts.audience_scope=excluded.audience_scope AND memory_facts.state='active' RETURNING *
-			""", id, scope, args.Optional("category") ?? previous?.Optional("category") ?? "fact", args.Optional("subject") ?? previous?.Required("subject") ?? throw DomainError.Invalid("缺少 subject"), args.Required("body"), db.Now, args.Optional("valid_until"), (int?)previous?["version"] + 1 ?? 1, action == "supersede" ? previous!["fact_id"] : null, resolved_person) ?? throw DomainError.Conflict("事实不可编辑");
 	}
 
 	private JsonNode? Poi(SqlSession session, JsonObject args) {

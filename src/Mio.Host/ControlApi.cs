@@ -78,9 +78,9 @@ internal static class ControlApi {
 			return Results.NoContent();
 		});
 		admin.MapPost("/control/restart-host", (HttpContext ctx, IHostApplicationLifetime lifetime, HostControl control, AuditService audit) => {
-			audit.RecordAccount(ctx.AccountId(), ctx.Username(), ctx.Role(), "control.restart_host", "control", "host", "触发宿主优雅重启（退出码 75）");
+			audit.RecordAccount(ctx.AccountId(), ctx.Username(), ctx.Role(), "control.restart_host", "control", "host", $"触发宿主优雅重启（退出码 {HostContract.RESTART_EXIT_CODE}）");
 			ctx.Response.OnCompleted(() => {
-				control.ExitCode = 75;
+				control.ExitCode = HostContract.RESTART_EXIT_CODE;
 				lifetime.StopApplication();
 				return Task.CompletedTask;
 			});
@@ -125,12 +125,14 @@ internal static class ControlApi {
 	private static object Status(HttpContext ctx, Database db, QuotaService quotas, PluginHost plugins, MioConfiguration settings, IAgentEngine engine, ChatOrchestrator chat) {
 		using Process process = Process.GetCurrentProcess();
 		using SqlSession session = db.Open();
-		bool admin = ctx.Role() is "root" or "owner";
+		bool admin = RolePolicy.IsAdmin(ctx.Role());
+		string version = typeof(Program).Assembly.GetName().Version?.ToString(3) ?? "1.0.0";
+		string platform = OperatingSystem.IsWindows() ? "windows" : OperatingSystem.IsMacOS() ? "macos" : "linux";
 		long uptime_sec = (long)(DateTime.UtcNow - process.StartTime.ToUniversalTime()).TotalSeconds;
 		string stage = chat.Stage;
 		if (!admin) {
 			return new {
-				Host = new { Version = "1.0.0", Platform = OperatingSystem.IsWindows() ? "windows" : "linux", UptimeSec = uptime_sec },
+				Host = new { Version = version, Platform = platform, UptimeSec = uptime_sec },
 				Engine = new { engine.Name, engine.Ready, Stage = stage, Since = chat.StageSince },
 				Channels = plugins.Statuses()
 			};
@@ -139,7 +141,7 @@ internal static class ControlApi {
 		string day = quotas.DayKey;
 		string blob_dir = Path.Combine(db.DirectoryPath, "attachments");
 		return new {
-			Host = new { Version = "1.0.0", Platform = OperatingSystem.IsWindows() ? "windows" : "linux", Pid = Environment.ProcessId, UptimeSec = uptime_sec, MemoryMib = process.WorkingSet64 / (1024 * 1024), DotnetVersion = Environment.Version.ToString(), RemoteProxyMode = settings.TrustForwardedHeaders },
+			Host = new { Version = version, Platform = platform, Pid = Environment.ProcessId, UptimeSec = uptime_sec, MemoryMib = process.WorkingSet64 / (1024 * 1024), DotnetVersion = Environment.Version.ToString(), RemoteProxyMode = settings.TrustForwardedHeaders },
 			Engine = new { engine.Name, engine.Ready, ActiveScopes = engine.ActiveScopeCount, Stage = stage, Since = chat.StageSince },
 			Channels = plugins.Statuses(),
 			Queues = new { QueuedMessages = session.Count("SELECT count(*) FROM messages WHERE status='queued'"), PendingDeliveries = session.Count("SELECT count(*) FROM deliveries WHERE status='queued'"), PendingApprovals = session.Count("SELECT count(*) FROM approvals WHERE status='pending' AND expires_at>$p0", db.Now), PendingReminders = session.Count("SELECT count(*) FROM reminders WHERE status='pending'") },

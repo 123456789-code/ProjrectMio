@@ -56,20 +56,14 @@ public sealed class DshAcpEngine(Database db, MioConfiguration settings, Approva
 		var patch = new StringBuilder();
 		patch.AppendLine("- id: system-prompt");
 		patch.AppendLine("  config:");
-		patch.AppendLine("    personaPrefix: '你是御坂澪。'");
+		patch.AppendLine("    personaPrefix: " + JsonSerializer.Serialize(settings.Engine.PersonaPrefix));
 		if (settings.Engine.Model is string model) {
 			patch.AppendLine("- id: acp");
 			patch.AppendLine("  config:");
 			patch.AppendLine("    provider: " + JsonSerializer.Serialize(provider));
 			patch.AppendLine("    model: " + JsonSerializer.Serialize(model));
 		}
-		string[] disabled = [
-			"tool-plugin-manager", "tool-working-directory", "tool-bash", "tool-pwsh", "tool-jobs",
-			"tool-fs", "tool-fs-search", "agent-instructions", "tool-skill", "tool-subagent-control",
-			"tool-subagent", "tool-subagent-fork", "tool-workflow", "tool-goal", "tool-web",
-			"tool-executor-ptc", "plan-mode"
-		];
-		foreach (string id in disabled) {
+		foreach (string id in settings.Engine.DshDisabledModules) {
 			patch.AppendLine("- id: " + id);
 			patch.AppendLine("  disabled: true");
 		}

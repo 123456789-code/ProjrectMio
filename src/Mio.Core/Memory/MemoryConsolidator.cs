@@ -179,7 +179,7 @@ public sealed class MemoryConsolidator(Database db, IAgentEngine engine, QuotaSe
 		}
 		bool rotate = false;
 		foreach (JsonObject item in facts.Cast<JsonObject>()) {
-			JsonObject fact = HostNativeToolProvider.CommitFact(db, session, scope, item);
+			JsonObject fact = MemoryRepository.CommitFact(db, session, scope, item);
 			JsonArray sources = Sources(item);
 			string[] evidence = [.. fact.Strings("source_message_ids").Union(sources.Select(id => (string)id!))];
 			session.Execute("UPDATE memory_facts SET source_message_ids_json=$p1 WHERE fact_id=$p0", fact["fact_id"], JsonSerializer.Serialize(evidence));

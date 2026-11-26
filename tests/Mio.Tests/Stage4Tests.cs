@@ -124,6 +124,7 @@ public sealed class Stage4Tests {
 			Assert.Equal("get_status", send.Required("action"));
 			await WriteAsync(new { Echo = send["echo"], Status = "ok", Retcode = 0 });
 			Assert.Equal("ok", (await call)!["status"]!.ToString());
+			await Assert.ThrowsAsync<DomainError>(() => plugins.InvokeAsync("qq_call", new JsonObject { ["action"] = "get_cookies", ["parameters"] = new JsonObject() }, token));
 			sending = plugin.SendAsync(message, token);
 			await ReadAsync();
 			await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, null, token);

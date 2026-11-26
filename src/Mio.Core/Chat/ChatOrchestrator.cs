@@ -245,14 +245,14 @@ public sealed class ChatOrchestrator(Database db, RuntimeConfig config, QuotaSer
 		if (person_id is null) {
 			return "guest";
 		}
-		return session.One("SELECT role FROM accounts WHERE person_id=$p0 AND disabled=0 ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'trusted' THEN 1 WHEN 'guest' THEN 2 ELSE 3 END LIMIT 1", person_id)?.Optional("role") ?? "guest";
+		return session.One($"SELECT role FROM accounts WHERE person_id=$p0 AND disabled=0 ORDER BY {RolePolicy.ROLE_RANK_SQL} LIMIT 1", person_id)?.Optional("role") ?? "guest";
 	}
 
 	/// <summary>执行单个模型回合：检查额度、组装输入、挂载工具回调并记录完整的 turn_trace。</summary>
 	private async Task<TurnContext> ExecuteAsync(SqlSession session, TurnContext turn, JsonArray receipts, string kind, CancellationToken token) {
 		string conversation_id = turn.ConversationId;
 		JsonArray batch = turn.Messages;
-		ToolDefinition[] tools = [.. plugins.Tools().Where(tool => tool.Enabled && (turn.SpeakerRole != "guest" || tool.Name is not ("shell_exec" or "python_run")))];
+		ToolDefinition[] tools = [.. plugins.Tools(turn.SpeakerRole).Where(tool => tool.Enabled)];
 		session.Execute("INSERT INTO turn_traces(trace_id,conversation_id,isolation_scope_id,trigger_kind,started_at,engine_name,model_input_json,injected_memories_json,mounted_tools_json) VALUES($p0,$p1,$p2,$p6,$p3,$p4,'{}','[]',$p5)", turn.TraceId, conversation_id, turn.Scope, db.Now, engine.Name, JsonSerializer.Serialize(tools.Select(tool => tool.Name)), kind);
 		void Status(string state, string detail = "") {
 			lock (Sync) {
@@ -293,8 +293,8 @@ public sealed class ChatOrchestrator(Database db, RuntimeConfig config, QuotaSer
 			var call = new JsonObject { ["tool_name"] = name, ["arguments"] = args.DeepClone() };
 			try {
 				Status("tool_running", name);
-				JsonNode? result = await plugins.InvokeAsync(name, args, linked.Token);
-				call["result"] = SummarizeToolResult(result);
+				JsonNode? result = await plugins.InvokeAsync(name, args, linked.Token, turn.SpeakerRole);
+				call["result"] = ToolResultHelper.Summarize(result);
 				return result;
 			}
 			catch (Exception error) when (error is not OperationCanceledException) {
@@ -414,14 +414,5 @@ public sealed class ChatOrchestrator(Database db, RuntimeConfig config, QuotaSer
 			Status("idle");
 		}
 		return turn;
-	}
-
-	private static JsonNode? SummarizeToolResult(JsonNode? result) {
-		if (result is JsonObject obj && obj.Optional("type") == "image" && obj["data"] is JsonValue data_value) {
-			JsonObject copy = obj.DeepClone().AsObject();
-			copy["data"] = $"[image base64 omitted, {data_value.ToString().Length} chars]";
-			return copy;
-		}
-		return result?.DeepClone();
 	}
 }

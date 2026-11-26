@@ -226,12 +226,9 @@ public sealed class ContextBuilder(Database db, TimeZoneInfo zone) {
 			if (query.Contains(segment, StringComparison.OrdinalIgnoreCase) || tokens.Any(token => token.Length >= 2 && !NoteStopWords.Contains(token) && segment.Contains(token, StringComparison.OrdinalIgnoreCase))) {
 				return true;
 			}
-		}
-		if ((notes.Contains("妈妈") || notes.Contains("母亲") || notes.Contains("父母") || notes.Contains("爸妈")) && (query.Contains("我妈") || query.Contains("老妈") || query.Contains("妈妈") || query.Contains("母亲") || query.Contains("爸妈") || query.Contains("父母"))) {
-			return true;
-		}
-		if ((notes.Contains("爸爸") || notes.Contains("父亲") || notes.Contains("父母") || notes.Contains("爸妈")) && (query.Contains("我爸") || query.Contains("老爸") || query.Contains("爸爸") || query.Contains("父亲") || query.Contains("爸妈") || query.Contains("父母"))) {
-			return true;
+			if (segment.Length == 2 && segment[0] == segment[1] && query.Contains(segment[0])) {
+				return true;
+			}
 		}
 		return false;
 	}

@@ -144,7 +144,7 @@ public sealed class DeepSeekApiEngine(EngineOptions options, HttpClient client) 
 					else {
 						result = new JsonObject { ["error"] = "工具参数不是合法的 JSON 对象，请检查格式后重试" };
 					}
-					messages.Add(new JsonObject { ["role"] = "tool", ["tool_call_id"] = item.Id, ["content"] = SanitizeToolContent(result) });
+					messages.Add(new JsonObject { ["role"] = "tool", ["tool_call_id"] = item.Id, ["content"] = ToolResultHelper.FormatForModelHistory(result) });
 				}
 			}
 			}
@@ -186,15 +186,6 @@ public sealed class DeepSeekApiEngine(EngineOptions options, HttpClient client) 
 		catch (JsonException) { }
 		parsed_args = new JsonObject();
 		return false;
-	}
-
-	private static string SanitizeToolContent(JsonNode? result) {
-		if (result is JsonObject obj && obj.Optional("type") == "image" && obj["data"] is JsonValue data_value) {
-			JsonObject copy = obj.DeepClone().AsObject();
-			copy["data"] = $"[image base64 omitted, {data_value.ToString().Length} chars]";
-			return copy.ToJsonString(TurnRequest.PromptJson);
-		}
-		return result?.ToJsonString(TurnRequest.PromptJson) ?? "null";
 	}
 
 	private static JsonArray TrimHistory(JsonArray messages) {

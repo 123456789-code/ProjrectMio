@@ -43,7 +43,8 @@ public sealed class RuntimeConfig(Database db) {
 					throw DomainError.Invalid("未知配置分组");
 				}
 				foreach ((string key, JsonNode? value) in changes) {
-					if (!known.ContainsKey(key) || !Valid(section, key, known[key], value)) {
+					bool dynamic_plugin = section == "plugins" && !string.IsNullOrWhiteSpace(key) && value is JsonValue pv && pv.TryGetValue<bool>(out _);
+					if (!dynamic_plugin && (!known.ContainsKey(key) || !Valid(section, key, known[key], value))) {
 						throw DomainError.Invalid($"配置项 {section}.{key} 的名称、类型或取值范围无效");
 					}
 					session.Execute("INSERT INTO kv_config(key,value_json,updated_at) VALUES($p0,$p1,$p2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at", section + "." + key, value?.ToJsonString() ?? "null", db.Now);

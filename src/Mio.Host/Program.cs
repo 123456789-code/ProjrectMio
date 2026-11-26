@@ -219,6 +219,7 @@ public partial class Program {
 			int code = status.HttpContext.Response.StatusCode;
 			await Access.Error(status.HttpContext, new DomainError(code, code switch { 401 => "UNAUTHENTICATED", 403 => "FORBIDDEN", 404 => "NOT_FOUND", _ => "HTTP_ERROR" }, code == 401 ? "请先登录" : ReasonPhrases.GetReasonPhrase(code)));
 		});
+		app.MapGet(HostContract.HEALTH_PATH, () => Results.Ok(new { Status = "ok" }));
 		app.MapPost("/internal/mcp", (HttpContext ctx, McpBridge bridge) => bridge.HandleAsync(ctx));
 		app.MapGroup("/api").RequireAuthorization().MapAuthenticated();
 		AuthApi.MapPublic(app);

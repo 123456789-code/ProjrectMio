@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using Mio.Core.Domain;
 using Mio.Core.Plugins;
 
 namespace Mio.Plugins.Cloudflare;
@@ -10,6 +11,7 @@ public sealed partial class CloudflareTunnelPlugin : IChannelPlugin {
 	public string ChannelId => "cloudflare";
 	public string ChannelType => "cloudflare";
 	public string DisplayName => "Cloudflare Tunnel";
+	public bool SupportsMessaging => false;
 
 	private readonly Lock Sync = new();
 	private CancellationTokenSource? Lifetime;
@@ -37,26 +39,22 @@ public sealed partial class CloudflareTunnelPlugin : IChannelPlugin {
 		return OperatingSystem.IsWindows() ? "cloudflared.exe" : "cloudflared";
 	}
 
-	private static string? ResolveTokenFile(JsonObject settings, string state_dir) {
+	private static (string? TokenFile, string? TokenValue) ResolveToken(JsonObject settings) {
 		string? file = Field(settings, "TokenFile");
 		if (!string.IsNullOrWhiteSpace(file)) {
 			string full = Path.GetFullPath(file);
 			if (File.Exists(full) && !string.IsNullOrWhiteSpace(File.ReadAllText(full))) {
-				return full;
+				return (full, null);
 			}
 		}
 		string? env = Field(settings, "TokenEnv");
 		if (!string.IsNullOrWhiteSpace(env)) {
 			string? secret = Environment.GetEnvironmentVariable(env);
 			if (!string.IsNullOrWhiteSpace(secret)) {
-				string dir = Path.Combine(state_dir, "cloudflared");
-				Directory.CreateDirectory(dir);
-				string temp = Path.Combine(dir, "env-tunnel.token");
-				File.WriteAllText(temp, secret.Trim());
-				return temp;
+				return (null, secret.Trim());
 			}
 		}
-		return null;
+		return (null, null);
 	}
 
 	public Task StartAsync(ChannelContext context, CancellationToken cancellation_token) {
@@ -88,8 +86,9 @@ public sealed partial class CloudflareTunnelPlugin : IChannelPlugin {
 				string edge_ip = Field(settings, "EdgeIpVersion") is { Length: > 0 } ip_ver ? ip_ver : "4";
 				string? public_host = Field(settings, "PublicHost");
 				string? metrics = Field(settings, "MetricsAddress");
-				string? token_file = ResolveTokenFile(settings, context.Database.DirectoryPath);
+				(string? token_file, string? token_value) = ResolveToken(settings);
 				string local_url = Field(settings, "LocalUrl") is { Length: > 0 } local ? local : "http://127.0.0.1:18765";
+				string health_path = Field(settings, "HealthCheckPath") is { Length: > 0 } custom_health ? custom_health : HostContract.HEALTH_PATH;
 				int check_interval = int.TryParse(Field(settings, "HealthCheckIntervalSeconds"), out int sec) ? Math.Clamp(sec, 10, 300) : 20;
 				bool public_probe = !string.Equals(Field(settings, "PublicProbeEnabled"), "false", StringComparison.OrdinalIgnoreCase);
 
@@ -114,10 +113,16 @@ public sealed partial class CloudflareTunnelPlugin : IChannelPlugin {
 					start.ArgumentList.Add("--metrics");
 					start.ArgumentList.Add(metrics);
 				}
+				bool named_tunnel = token_file is not null || token_value is not null;
 				if (token_file is not null) {
 					start.ArgumentList.Add("run");
 					start.ArgumentList.Add("--token-file");
 					start.ArgumentList.Add(token_file);
+					Status = new("reconnecting", string.IsNullOrWhiteSpace(public_host) ? "正在连接 Named Tunnel" : $"正在连接 https://{public_host}");
+				}
+				else if (token_value is not null) {
+					start.Environment["TUNNEL_TOKEN"] = token_value;
+					start.ArgumentList.Add("run");
 					Status = new("reconnecting", string.IsNullOrWhiteSpace(public_host) ? "正在连接 Named Tunnel" : $"正在连接 https://{public_host}");
 				}
 				else {
@@ -134,7 +139,7 @@ public sealed partial class CloudflareTunnelPlugin : IChannelPlugin {
 				using var log_gate = new SemaphoreSlim(1);
 				Task stderr_task = PumpLogsAsync(process.StandardError, log_file, log_gate, public_host, run_cancel.Token);
 				Task stdout_task = PumpLogsAsync(process.StandardOutput, log_file, log_gate, public_host, run_cancel.Token);
-				Task health_task = MonitorHealthAsync(metrics, public_host, local_url, token_file is not null && public_probe, check_interval, run_cancel, process);
+				Task health_task = MonitorHealthAsync(metrics, public_host, local_url, health_path, named_tunnel && public_probe, check_interval, run_cancel, process);
 
 				await process.WaitForExitAsync(run_cancel.Token);
 				await run_cancel.CancelAsync();
@@ -217,7 +222,7 @@ public sealed partial class CloudflareTunnelPlugin : IChannelPlugin {
 	}
 
 	/// <summary>定期检查 cloudflared /ready 指标及公网探活，连续异常时重启隧道进程。</summary>
-	private async Task MonitorHealthAsync(string? metrics, string? public_host, string local_url, bool public_probe, int interval_seconds, CancellationTokenSource run_cancel, Process process) {
+	private async Task MonitorHealthAsync(string? metrics, string? public_host, string local_url, string health_path, bool public_probe, int interval_seconds, CancellationTokenSource run_cancel, Process process) {
 		CancellationToken token = run_cancel.Token;
 		if (string.IsNullOrWhiteSpace(metrics) && (!public_probe || string.IsNullOrWhiteSpace(public_host))) {
 			return;
@@ -265,11 +270,12 @@ public sealed partial class CloudflareTunnelPlugin : IChannelPlugin {
 				}
 
 				if (public_probe && !string.IsNullOrWhiteSpace(public_host) && tick % 3 == 0) {
-					bool public_ok = await ProbeEndpointAsync(http, $"https://{public_host}/api/auth/bootstrap-status", token);
+					string probe_suffix = health_path.StartsWith('/') ? health_path : "/" + health_path;
+					bool public_ok = await ProbeEndpointAsync(http, $"https://{public_host}{probe_suffix}", token);
 					if (public_ok) {
 						public_fail_streak = 0;
 					}
-					else if (await ProbeEndpointAsync(http, local_url.TrimEnd('/') + "/api/auth/bootstrap-status", token)) {
+					else if (await ProbeEndpointAsync(http, local_url.TrimEnd('/') + probe_suffix, token)) {
 						public_fail_streak++;
 						if (public_fail_streak >= 2) {
 							Status = new("reconnecting", $"公网 https://{public_host} 连续不可达，正在自动重连", last_error: "本机服务正常但公网探活连续失败，触发自愈重连");

@@ -143,7 +143,7 @@ public sealed class ShellToolProvider(MioConfiguration settings, Database db, Ap
 	private readonly Territory Area = new(settings);
 	public override string Name => "shell_exec";
 	public override IReadOnlyList<ToolDefinition> GetTools() {
-		return [Define("shell_exec", "在工作目录执行 shell 命令", "command cwd?")];
+		return [Define("shell_exec", "在工作目录执行 shell 命令", "command cwd?", denied_roles: ["guest"])];
 	}
 
 	public override async Task<JsonNode?> InvokeAsync(string name, JsonObject arguments, CancellationToken cancellation_token) {
@@ -167,9 +167,16 @@ public sealed class ShellToolProvider(MioConfiguration settings, Database db, Ap
 		}
 		string executable = string.IsNullOrEmpty(settings.Tools.ShellExecutable) ? DefaultShell() : settings.Tools.ShellExecutable;
 		string command = arguments.Required("command");
-		string name_only = Path.GetFileNameWithoutExtension(executable);
-		bool is_powershell = name_only.Equals("pwsh", StringComparison.OrdinalIgnoreCase) || name_only.Equals("powershell", StringComparison.OrdinalIgnoreCase);
-		return await UtilityProcess.RunAsync(executable, cwd, is_powershell ? ["-NoProfile", "-NonInteractive", "-Command", command] : ["-c", command], cancellation_token);
+		return await UtilityProcess.RunAsync(executable, cwd, BuildShellArgs(executable, command), cancellation_token);
+	}
+
+	private static string[] BuildShellArgs(string executable, string command) {
+		string name_only = Path.GetFileNameWithoutExtension(executable).ToLowerInvariant();
+		return name_only switch {
+			"pwsh" or "powershell" => ["-NoProfile", "-NonInteractive", "-Command", command],
+			"cmd" => ["/d", "/s", "/c", command],
+			_ => ["-c", command]
+		};
 	}
 
 	private static string DefaultShell() {
@@ -187,7 +194,7 @@ public sealed class PythonToolProvider(MioConfiguration settings) : ToolProvider
 	private readonly Territory Area = new(settings);
 	public override string Name => "python_exec";
 	public override IReadOnlyList<ToolDefinition> GetTools() {
-		return [Define("python_run", "在领地运行 Python", "code")];
+		return [Define("python_run", "在领地运行 Python", "code", denied_roles: ["guest"])];
 	}
 	public override Task<JsonNode?> InvokeAsync(string name, JsonObject arguments, CancellationToken cancellation_token) {
 		if (TurnContext.Ambient.Value?.SpeakerRole == "guest") {

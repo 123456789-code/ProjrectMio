@@ -15,13 +15,19 @@ public sealed class TelegramChannelPlugin : IChannelPlugin, IToolProvider {
 	public string DisplayName => "Telegram Bot";
 	public string Name => "telegram";
 
+	private static readonly HashSet<string> DefaultAllowedMethods = new([
+		"getMe", "getChat", "getChatMember", "getChatMemberCount", "getChatAdministrators",
+		"sendMessage", "sendPhoto", "sendDocument", "sendChatAction", "setMessageReaction",
+		"sendPoll", "editMessageText", "deleteMessage"
+	], StringComparer.Ordinal);
 	private readonly Lock Sync = new();
 	private CancellationTokenSource? Lifetime;
 	private CancellationTokenSource? SessionCancel;
 	private Task Worker = Task.CompletedTask;
 	private volatile ChannelStatus Status = new("offline", "");
 	private volatile BotSession? ActiveSession;
-	private volatile string? BlobRoot;
+	private volatile IBlobStore? Blobs;
+	private volatile HashSet<string> AllowedMethods = DefaultAllowedMethods;
 
 	/// <summary>Telegram Bot HTTP API 会话封装，统一处理 JSON 与表单上传请求。</summary>
 	private sealed class BotSession(HttpClient http, string api_base, string token) : IDisposable {
@@ -125,7 +131,16 @@ public sealed class TelegramChannelPlugin : IChannelPlugin, IToolProvider {
 
 	public Task StartAsync(ChannelContext context, CancellationToken cancellation_token) {
 		cancellation_token.ThrowIfCancellationRequested();
-		BlobRoot = Path.Combine(context.Database.DirectoryPath, "attachments");
+		Blobs = context.Blobs;
+		if (context.Settings["Telegram"]?["AllowedMethods"] is JsonArray custom_methods) {
+			var set = new HashSet<string>(DefaultAllowedMethods, StringComparer.Ordinal);
+			foreach (JsonNode? item in custom_methods) {
+				if (item?.ToString() is { Length: > 0 } method_name) {
+					set.Add(method_name);
+				}
+			}
+			AllowedMethods = set;
+		}
 		lock (Sync) {
 			if (Lifetime is null) {
 				Lifetime = new();
@@ -242,19 +257,11 @@ public sealed class TelegramChannelPlugin : IChannelPlugin, IToolProvider {
 		if (string.IsNullOrEmpty(chat_id) || string.IsNullOrEmpty(user_id)) {
 			return;
 		}
-		string? conversation_id;
-		using (SqlSession sql = context.Database.Open()) {
-			JsonObject? conversation = chat_type switch {
-				"private" => sql.One(
-					"SELECT c.conversation_id FROM channel_bindings b JOIN conversations c ON c.owner_person_id=b.person_id WHERE b.channel_type=$p0 AND b.channel_instance_id IN ($p1,'default') AND b.external_user_id=$p2 AND b.active=1 AND c.kind IN ('private','owner_unified') ORDER BY (b.channel_instance_id=$p1) DESC, c.kind='owner_unified' DESC LIMIT 1",
-					ChannelType, ChannelId, user_id),
-				"group" or "supergroup" => sql.One(
-					"SELECT conversation_id FROM conversations WHERE kind='group' AND channel_type=$p0 AND external_conversation_id=$p1",
-					ChannelType, "group:" + chat_id),
-				_ => null
-			};
-			conversation_id = conversation?.Required("conversation_id");
-		}
+		string? conversation_id = chat_type switch {
+			"private" => context.Router.ResolvePrivate(ChannelType, ChannelId, user_id),
+			"group" or "supergroup" => context.Router.ResolveGroup(ChannelType, chat_id),
+			_ => null
+		};
 		if (conversation_id is null) {
 			return;
 		}
@@ -391,13 +398,13 @@ public sealed class TelegramChannelPlugin : IChannelPlugin, IToolProvider {
 					last_id = sent["result"]?["message_id"]?.ToString() ?? last_id;
 				}
 			}
-			string? root = BlobRoot;
-			if (root is not null) {
+			IBlobStore? blobs = Blobs;
+			if (blobs is not null) {
 				foreach (Attachment att in message.Attachments) {
 					if (att.StoragePath is null) {
 						continue;
 					}
-					string path = Path.Combine(root, att.StoragePath);
+					string path = blobs.ResolvePath(att.StoragePath);
 					if (!File.Exists(path)) {
 						continue;
 					}
@@ -434,14 +441,19 @@ public sealed class TelegramChannelPlugin : IChannelPlugin, IToolProvider {
 				Name = "telegram_call",
 				Provider = Name,
 				Category = "channel",
-				Description = "调用 Telegram Bot API 方法（仅在 Telegram 插件启用时可用）",
-				InputSchema = JsonNode.Parse("""{"type":"object","properties":{"method":{"type":"string"},"parameters":{"type":"object"}},"required":["method","parameters"]}""")!.AsObject()
+				Description = "调用白名单内的 Telegram Bot API 安全方法（仅在 Telegram 插件启用时可用）",
+				InputSchema = JsonNode.Parse("""{"type":"object","properties":{"method":{"type":"string"},"parameters":{"type":"object"}},"required":["method","parameters"]}""")!.AsObject(),
+				DeniedRoles = ["guest"]
 			}
 		];
 	}
 
 	public async Task<JsonNode?> InvokeAsync(string name, JsonObject arguments, CancellationToken cancellation_token) {
+		string method = arguments.Required("method");
+		if (!AllowedMethods.Contains(method)) {
+			throw new DomainError(403, "FORBIDDEN", $"Telegram API 方法 {method} 不在安全白名单内");
+		}
 		BotSession session = ActiveSession ?? throw new InvalidOperationException("Telegram 通道离线");
-		return await session.CallJsonAsync(arguments.Required("method"), arguments["parameters"]?.AsObject() ?? new JsonObject(), cancellation_token);
+		return await session.CallJsonAsync(method, arguments["parameters"]?.AsObject() ?? new JsonObject(), cancellation_token);
 	}
 }

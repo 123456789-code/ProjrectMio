@@ -60,8 +60,9 @@ internal sealed class SocketHub(Database db, ApprovalService approvals, IHostApp
 		using WebSocket socket = await context.WebSockets.AcceptWebSocketAsync();
 		using var cancel = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, lifetime.ApplicationStopping);
 		var peer = new Peer(context.User);
+		string server_version = typeof(Program).Assembly.GetName().Version?.ToString(3) ?? "1.0.0";
 		using (SqlSession session = db.Open()) {
-			peer.Queue.Writer.TryWrite(Encode("hello", new { ServerVersion = "1.0.0", Role = context.Role(), UnreadApprovals = context.Role() is "root" or "owner" ? session.Count("SELECT count(*) FROM approvals WHERE status='pending' AND expires_at>$p0", db.Now) : 0 }));
+			peer.Queue.Writer.TryWrite(Encode("hello", new { ServerVersion = server_version, Role = context.Role(), UnreadApprovals = RolePolicy.IsAdmin(context.Role()) ? session.Count("SELECT count(*) FROM approvals WHERE status='pending' AND expires_at>$p0", db.Now) : 0 }));
 		}
 		Peers.TryAdd(peer, 0);
 		Task writer = WriteAsync(peer, socket, cancel.Token);

@@ -10,20 +10,32 @@ public sealed class MioConfiguration {
 	public string? TerritoryRoot { get; init; }
 	public string WebDistPath { get; init; } = Path.Combine("web", "dist");
 	public string TimeZone { get; init; } = "Asia/Shanghai";
+	public string? ReferenceImagePath { get; init; }
 	public EngineOptions Engine { get; init; } = new();
 	public ToolOptions Tools { get; init; } = new();
 
-	/// <summary>查找角色设定参考图路径及 MIME 类型（优先状态目录，其次前端静态资源）。</summary>
+	private static readonly Dictionary<string, string> ImageMimeByExt = new(StringComparer.OrdinalIgnoreCase) {
+		[".png"] = "image/png",
+		[".jpg"] = "image/jpeg",
+		[".jpeg"] = "image/jpeg",
+		[".webp"] = "image/webp",
+		[".gif"] = "image/gif"
+	};
+
+	/// <summary>查找角色设定参考图路径及 MIME 类型（优先显式配置，其次状态目录与静态资源目录）。</summary>
 	public (string Path, string MimeType)? FindReferenceImage(string state_directory) {
-		string? path = new[] {
-			Path.Combine(state_directory, "persona-reference.png"),
-			Path.Combine(state_directory, "mio-full.jpg"),
-			Path.Combine(Path.GetFullPath(WebDistPath), "assets", "mio-full.jpg")
-		}.FirstOrDefault(File.Exists);
+		List<string> candidates = [];
+		if (!string.IsNullOrWhiteSpace(ReferenceImagePath)) {
+			candidates.Add(Path.GetFullPath(ReferenceImagePath));
+		}
+		candidates.Add(Path.Combine(state_directory, "persona-reference.png"));
+		candidates.Add(Path.Combine(state_directory, "mio-full.jpg"));
+		candidates.Add(Path.Combine(Path.GetFullPath(WebDistPath), "assets", "mio-full.jpg"));
+		string? path = candidates.FirstOrDefault(File.Exists);
 		if (path is null) {
 			return null;
 		}
-		string mime = Path.GetExtension(path).Equals(".png", StringComparison.OrdinalIgnoreCase) ? "image/png" : "image/jpeg";
+		string mime = ImageMimeByExt.GetValueOrDefault(Path.GetExtension(path), "application/octet-stream");
 		return (path, mime);
 	}
 }
@@ -36,6 +48,13 @@ public sealed class EngineOptions {
 	public string[] DshArguments { get; init; } = [];
 	public bool ElectronLauncher { get; init; }
 	public string? Model { get; init; }
+	public string PersonaPrefix { get; init; } = "你是御坂澪。";
+	public string[] DshDisabledModules { get; init; } = [
+		"tool-plugin-manager", "tool-working-directory", "tool-bash", "tool-pwsh", "tool-jobs",
+		"tool-fs", "tool-fs-search", "agent-instructions", "tool-skill", "tool-subagent-control",
+		"tool-subagent", "tool-subagent-fork", "tool-workflow", "tool-goal", "tool-web",
+		"tool-executor-ptc", "plan-mode"
+	];
 	public string? DeepSeekApiBaseUrl { get; init; }
 	public string? DeepSeekApiKeyEnv { get; init; }
 }

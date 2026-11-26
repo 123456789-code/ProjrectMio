@@ -52,7 +52,7 @@ internal sealed class StatusPopupForm : Form {
 		StartPosition = FormStartPosition.Manual;
 		BackColor = MioTheme.Surface;
 		Font = new Font("Microsoft YaHei UI", 9.5f);
-		ClientSize = new Size(376, 360);
+		ClientSize = new Size(376, 82 + 318);
 		DoubleBuffered = true;
 
 		var header = new Panel { Dock = DockStyle.Top, Height = 82, Padding = new Padding(16, 14, 16, 12) };
@@ -172,7 +172,6 @@ internal sealed class StatusPopupForm : Form {
 		body.Controls.Add(row);
 		body.Controls.Add(quit);
 
-		ClientSize = new Size(376, 82 + 318);
 		Controls.Add(body);
 		Controls.Add(header);
 

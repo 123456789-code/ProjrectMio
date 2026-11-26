@@ -24,23 +24,28 @@ public sealed class Database {
 		Directory.CreateDirectory(DirectoryPath);
 		using SqlSession session = Open();
 		session.Execute("PRAGMA journal_mode=WAL");
+		long current_version = session.Count("PRAGMA user_version");
 		using Stream schema = typeof(Database).Assembly.GetManifestResourceStream("Mio.Core.Storage.Schema.sql")!;
 		using var reader = new StreamReader(schema);
 		session.Begin(immediate: true);
 		session.Execute(reader.ReadToEnd());
-		Migrate(session);
+		if (current_version > 0 && current_version < 3) {
+			MigrateFromVersion(session, current_version);
+		}
 		session.Commit();
 	}
 
-	private static void Migrate(SqlSession session) {
-		HashSet<string> persona_columns = session.Rows("PRAGMA table_info(persona_versions)")
-			.Select(row => row.Required("name"))
-			.ToHashSet(StringComparer.OrdinalIgnoreCase);
-		if (!persona_columns.Contains("editor_account_id")) {
-			session.Execute("ALTER TABLE persona_versions ADD COLUMN editor_account_id TEXT REFERENCES accounts(account_id)");
-		}
-		if (!persona_columns.Contains("editor_username")) {
-			session.Execute("ALTER TABLE persona_versions ADD COLUMN editor_username TEXT");
+	private static void MigrateFromVersion(SqlSession session, long from_version) {
+		if (from_version < 3) {
+			HashSet<string> persona_columns = session.Rows("PRAGMA table_info(persona_versions)")
+				.Select(row => row.Required("name"))
+				.ToHashSet(StringComparer.OrdinalIgnoreCase);
+			if (!persona_columns.Contains("editor_account_id")) {
+				session.Execute("ALTER TABLE persona_versions ADD COLUMN editor_account_id TEXT REFERENCES accounts(account_id)");
+			}
+			if (!persona_columns.Contains("editor_username")) {
+				session.Execute("ALTER TABLE persona_versions ADD COLUMN editor_username TEXT");
+			}
 		}
 	}
 
