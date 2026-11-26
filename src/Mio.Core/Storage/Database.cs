@@ -105,6 +105,8 @@ public sealed class SqlSession : IDisposable {
 			JsonValueKind.String => value.ToString(),
 			JsonValueKind.True => 1,
 			JsonValueKind.False => 0,
+			JsonValueKind.Null => DBNull.Value,
+			JsonValueKind.Number => value.TryGetValue(out long integer) ? integer : value.TryGetValue(out double floating) ? floating : value.ToJsonString(),
 			_ => value.ToJsonString()
 		};
 	}

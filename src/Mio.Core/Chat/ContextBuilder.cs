@@ -29,6 +29,7 @@ public sealed class TurnContext(string trace_id, JsonObject conversation, JsonAr
 	public string? SourceChannelOverride { get; init; }
 	public JsonArray Sent { get; } = [];
 	public JsonArray Calls { get; } = [];
+	public string StopReason { get; internal set; } = "error";
 }
 
 /// <summary>上下文组装器，按隔离域检索衰减后的 L2/L3 记忆并拼装喂给模型的 JSON 输入。</summary>

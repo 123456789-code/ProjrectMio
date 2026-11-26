@@ -14,7 +14,7 @@ internal static class Observatory {
 	public static void Map(RouteGroupBuilder admin) {
 		admin.MapGet("/traces", (Database db, string? conversation_id, string? before, int? limit) => {
 			using SqlSession session = db.Open();
-			int size = Math.Max(1, limit ?? 30);
+			int size = Math.Clamp(limit ?? 30, 1, 200);
 			List<JsonObject> rows = session.Rows("""
 				SELECT trace_id,conversation_id,trigger_kind,started_at,completed_at,engine_name,stop_reason,error_message,
 				json_array_length(tool_calls_json) AS tool_call_count,json_array_length(injected_memories_json) AS injected_memory_count,
@@ -41,7 +41,7 @@ internal static class Observatory {
 		admin.MapGet("/tools", (PluginHost plugins) => new { Items = plugins.Tools() });
 		admin.MapGet("/memory/episodes", (Database db, string? scope, bool? include_disabled, string? q, int? limit) => {
 			using SqlSession session = db.Open();
-			List<JsonObject> rows = session.Rows("SELECT * FROM memory_episodes WHERE ($p0 IS NULL OR audience_scope=$p0) AND (disabled=0 OR $p1) AND ($p2 IS NULL OR instr(title||' '||vivid_text||' '||hazy_text||' '||faint_text||' '||keywords,$p2)>0) ORDER BY occurred_at DESC LIMIT $p3", scope, include_disabled ?? false, q, limit ?? 50);
+			List<JsonObject> rows = session.Rows("SELECT * FROM memory_episodes WHERE ($p0 IS NULL OR audience_scope=$p0) AND (disabled=0 OR $p1) AND ($p2 IS NULL OR instr(title||' '||vivid_text||' '||hazy_text||' '||faint_text||' '||keywords,$p2)>0) ORDER BY occurred_at DESC LIMIT $p3", scope, include_disabled ?? false, q, Math.Clamp(limit ?? 50, 1, 200));
 			JsonNode config = RuntimeConfig.Read(session)["memory"]!;
 			return new { Items = rows.Select(row => Episode(row, db.Clock, config)).ToArray() };
 		});
@@ -104,6 +104,9 @@ internal static class Observatory {
 			return Results.Json(item, statusCode: 201);
 		});
 		admin.MapPatch("/initiative/poi/{poi_id}", (HttpContext ctx, string poi_id, JsonObject body, Database db, AuditService audit) => {
+			if (body.Optional("status") is not (null or "active" or "paused" or "done" or "archived")) {
+				throw DomainError.Invalid("兴趣点状态无效");
+			}
 			JsonObject patch = body.DeepClone().AsObject();
 			body["last_touched_at"] = db.Now;
 			JsonObject updated = ManagementApi.Patch(db, "poi_items", "poi_id", poi_id, body, "title", "description", "status", "priority", "notes", "last_touched_at");
@@ -121,7 +124,7 @@ internal static class Observatory {
 		});
 		admin.MapGet("/initiative/events", (Database db, int? limit) => {
 			using SqlSession session = db.Open();
-			return new { Items = session.Rows("SELECT * FROM initiative_events ORDER BY triggered_at DESC LIMIT $p0", limit ?? 50) };
+			return new { Items = session.Rows("SELECT * FROM initiative_events ORDER BY triggered_at DESC LIMIT $p0", Math.Clamp(limit ?? 50, 1, 200)) };
 		});
 		admin.MapPost("/initiative/trigger-now", async (HttpContext ctx, IEngineControl engine, AuditService audit, CancellationToken token) => {
 			InitiativeResult result = await engine.TriggerAsync(token);

@@ -12,10 +12,13 @@ namespace Mio.Host;
 
 /// <summary>WebSocket 实时事件中心（/api/ws），按用户权限过滤并推送消息流、状态与审批事件。</summary>
 internal sealed class SocketHub(Database db, ApprovalService approvals, IHostApplicationLifetime lifetime) : IRealtimeSink {
+	private const int MAX_FRAME_BYTES = 64 * 1024;
+	private const int MAX_QUEUED_EVENTS = 256;
+
 	/// <summary>单个已连接 WebSocket 客户端的身份与待发送消息队列。</summary>
 	private sealed class Peer(ClaimsPrincipal user) {
 		public ClaimsPrincipal User { get; } = user;
-		public Channel<byte[]> Queue { get; } = Channel.CreateUnbounded<byte[]>(new UnboundedChannelOptions { SingleReader = true });
+		public Channel<byte[]> Queue { get; } = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(MAX_QUEUED_EVENTS) { SingleReader = true, FullMode = BoundedChannelFullMode.DropOldest });
 	}
 
 	private readonly ConcurrentDictionary<Peer, byte> Peers = new();
@@ -74,7 +77,13 @@ internal sealed class SocketHub(Database db, ApprovalService approvals, IHostApp
 			Peers.TryRemove(peer, out _);
 			peer.Queue.Writer.TryComplete();
 			if (socket.State is WebSocketState.CloseReceived or WebSocketState.Open) {
-				await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, null, CancellationToken.None);
+				using var close_timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+				try {
+					await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, null, close_timeout.Token);
+				}
+				catch {
+					// Ignore close handshake timeout or abrupt disconnect on teardown.
+				}
 			}
 		}
 	}
@@ -96,12 +105,25 @@ internal sealed class SocketHub(Database db, ApprovalService approvals, IHostApp
 			if (part.MessageType == WebSocketMessageType.Close || !Access.Current(db, peer.User)) {
 				return;
 			}
+			if (frame.Length + part.Count > MAX_FRAME_BYTES) {
+				using var close_timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+				try {
+					await socket.CloseOutputAsync(WebSocketCloseStatus.MessageTooBig, "Frame exceeds 64 KiB limit", close_timeout.Token);
+				}
+				catch { }
+				return;
+			}
 			frame.Write(buffer, 0, part.Count);
 			if (part.EndOfMessage) {
 				frame.Position = 0;
-				using JsonDocument document = await JsonDocument.ParseAsync(frame, cancellationToken: token);
-				if (document.RootElement.TryGetProperty("type", out JsonElement type) && type.GetString() == "ping") {
-					peer.Queue.Writer.TryWrite(JsonSerializer.SerializeToUtf8Bytes(new { Event = "pong", Timestamp = db.Now }, Database.Json));
+				try {
+					using JsonDocument document = await JsonDocument.ParseAsync(frame, cancellationToken: token);
+					if (document.RootElement.ValueKind == JsonValueKind.Object && document.RootElement.TryGetProperty("type", out JsonElement type) && type.ValueKind == JsonValueKind.String && type.GetString() == "ping") {
+						peer.Queue.Writer.TryWrite(JsonSerializer.SerializeToUtf8Bytes(new { Event = "pong", Timestamp = db.Now }, Database.Json));
+					}
+				}
+				catch (JsonException) {
+					// Ignore malformed client frames instead of crashing the WebSocket loop.
 				}
 				frame.SetLength(0);
 			}

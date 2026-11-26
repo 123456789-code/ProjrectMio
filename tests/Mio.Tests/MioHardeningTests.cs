@@ -551,4 +551,158 @@ public sealed class MioHardeningTests {
 		await Task.WhenAll(writers);
 		Assert.Equal(80, session.Count("SELECT count(*) FROM kv_config WHERE key LIKE 'concurrent:%'"));
 	}
+
+	[Fact]
+	public async Task DeepSeekEngineBoundsToolLoopsPreservesInterruptedUserMessageAndStripsImageBase64() {
+		string env_name = "MIO_TEST_DS_KEY_" + Database.Id().Replace("-", "");
+		Environment.SetEnvironmentVariable(env_name, "test-key");
+		try {
+			var captured = new List<JsonObject>();
+			int call_no = 0;
+			using var handler = new StubHttpHandler(req => {
+				string body = req.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+				captured.Add(JsonNode.Parse(body)!.AsObject());
+				int current = Interlocked.Increment(ref call_no);
+				if (current == 1) {
+					string sse = """
+						data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"img_tool","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}
+
+						data: [DONE]
+
+						""";
+					return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(sse, Encoding.UTF8, "text/event-stream") };
+				}
+				if (current == 2) {
+					string sse = """
+						data: {"choices":[{"delta":{"content":"收到图片"},"finish_reason":"stop"}]}
+
+						data: [DONE]
+
+						""";
+					return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(sse, Encoding.UTF8, "text/event-stream") };
+				}
+				if (current == 3) {
+					// Simulate hanging stream that gets interrupted.
+					string sse = """
+						data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c2","function":{"name":"wait_tool","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}
+
+						data: [DONE]
+
+						""";
+					return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(sse, Encoding.UTF8, "text/event-stream") };
+				}
+				if (current == 4) {
+					string sse = """
+						data: {"choices":[{"delta":{"content":"继续回复"},"finish_reason":"stop"}]}
+
+						data: [DONE]
+
+						""";
+					return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(sse, Encoding.UTF8, "text/event-stream") };
+				}
+				// Infinite tool loop test on separate scope.
+				string loop_sse = """
+					data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"loop","function":{"name":"noop","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}
+
+					data: [DONE]
+
+					""";
+				return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(loop_sse, Encoding.UTF8, "text/event-stream") };
+			});
+			using var client = new HttpClient(handler);
+			var engine = new DeepSeekApiEngine(new EngineOptions { DeepSeekApiBaseUrl = "https://deepseek.test", DeepSeekApiKeyEnv = env_name, Model = "deepseek-chat" }, client);
+
+			// 1. Image base64 from tool output must be stripped before entering conversation history.
+			string big_b64 = new('A', 20_000);
+			TurnResult r1 = await engine.RunTurnAsync(new TurnRequest {
+				Scope = "scope:owner",
+				TraceId = "t1",
+				Tools = [],
+				BuildInput = (_, _) => new JsonObject { ["text"] = "看这张图" },
+				InvokeAsync = (_, _, _) => Task.FromResult<JsonNode?>(new JsonObject { ["type"] = "image", ["mimeType"] = "image/png", ["data"] = big_b64 })
+			}, CancellationToken.None);
+			Assert.Equal("收到图片", r1.Text);
+			Assert.DoesNotContain(big_b64, captured[1].ToJsonString());
+			Assert.Contains("image base64 omitted", captured[1].ToJsonString());
+
+			// 2. Interrupted turn must preserve the interrupted user message in history for the next turn.
+			using var cts = new CancellationTokenSource();
+			await Assert.ThrowsAsync<OperationCanceledException>(() => engine.RunTurnAsync(new TurnRequest {
+				Scope = "scope:owner",
+				TraceId = "t2",
+				Tools = [],
+				BuildInput = (_, _) => new JsonObject { ["text"] = "被打断的重要消息A" },
+				InvokeAsync = (_, _, token) => {
+					cts.Cancel();
+					token.ThrowIfCancellationRequested();
+					return Task.FromResult<JsonNode?>(null);
+				}
+			}, cts.Token));
+
+			TurnResult r3 = await engine.RunTurnAsync(new TurnRequest {
+				Scope = "scope:owner",
+				TraceId = "t3",
+				Tools = [],
+				BuildInput = (_, _) => new JsonObject { ["text"] = "插话消息B" },
+				InvokeAsync = (_, _, _) => Task.FromResult<JsonNode?>(null)
+			}, CancellationToken.None);
+			Assert.Equal("继续回复", r3.Text);
+			string turn3_payload = captured[3].ToJsonString(TurnRequest.PromptJson);
+			Assert.Contains("被打断的重要消息A", turn3_payload);
+			Assert.Contains("插话消息B", turn3_payload);
+
+			// 3. Infinite tool loop must stop at MAX_TOOL_ROUNDS instead of looping forever.
+			await Assert.ThrowsAsync<InvalidOperationException>(() => engine.RunTurnAsync(new TurnRequest {
+				Scope = "scope:loop",
+				TraceId = "t4",
+				Tools = [],
+				BuildInput = (_, _) => new JsonObject { ["text"] = "loop" },
+				InvokeAsync = (_, _, _) => Task.FromResult<JsonNode?>(new JsonObject { ["ok"] = true })
+			}, CancellationToken.None));
+		}
+		finally {
+			Environment.SetEnvironmentVariable(env_name, null);
+		}
+	}
+
+	[Fact]
+	public async Task PatchValidationRejectsInvalidTypesAndConfigRangesAndSocketHubRejectsOversizedFrames() {
+		await using var host = new TestHost();
+		using HttpClient root = await host.LoginAsync("root");
+		using HttpClient owner = await host.LoginAsync("owner");
+		using SqlSession session = host.Db.Open();
+		string owner_person = session.One("SELECT person_id FROM accounts WHERE role='owner'")!.Required("person_id");
+
+		// Invalid boolean column string must return 400 and never corrupt SQLite boolean reads.
+		HttpResponseMessage bad_person = await root.PatchAsJsonAsync($"/api/admin/persons/{owner_person}", new JsonObject { ["use_shared_pool"] = "yes" });
+		Assert.Equal(HttpStatusCode.BadRequest, bad_person.StatusCode);
+		(await root.GetAsync("/api/admin/overview")).EnsureSuccessStatusCode();
+
+		// Invalid RuntimeConfig values must return 400.
+		HttpResponseMessage bad_time = await owner.PatchAsJsonAsync("/api/config", new JsonObject { ["initiative"] = new JsonObject { ["active_start"] = "not-a-time" } });
+		Assert.Equal(HttpStatusCode.BadRequest, bad_time.StatusCode);
+		HttpResponseMessage bad_threshold = await owner.PatchAsJsonAsync("/api/config", new JsonObject { ["memory"] = new JsonObject { ["faint_threshold"] = 0.8, ["vivid_threshold"] = 0.2 } });
+		Assert.Equal(HttpStatusCode.BadRequest, bad_threshold.StatusCode);
+
+		// WebSocket must survive malformed JSON and reject oversized frames (> 64 KiB).
+		using HttpClient ws_login = host.Client();
+		using HttpResponseMessage login_resp = await ws_login.PostAsJsonAsync("/api/auth/login", new { Username = "owner", Password = "test password" });
+		login_resp.EnsureSuccessStatusCode();
+		string cookie = login_resp.Headers.GetValues("Set-Cookie").First().Split(';')[0];
+		var ws_client = host.Server.CreateWebSocketClient();
+		ws_client.ConfigureRequest = req => req.Headers.Cookie = cookie;
+		using WebSocket socket = await ws_client.ConnectAsync(new Uri("ws://localhost/api/ws"), CancellationToken.None);
+		byte[] buffer = new byte[4096];
+		_ = await socket.ReceiveAsync(buffer.AsMemory(), CancellationToken.None); // hello
+		await socket.SendAsync(Encoding.UTF8.GetBytes("not-json").AsMemory(), WebSocketMessageType.Text, true, CancellationToken.None);
+		await socket.SendAsync(Encoding.UTF8.GetBytes("""{"type":"ping"}""").AsMemory(), WebSocketMessageType.Text, true, CancellationToken.None);
+		ValueWebSocketReceiveResult pong = await socket.ReceiveAsync(buffer.AsMemory(), CancellationToken.None);
+		Assert.Contains("pong", Encoding.UTF8.GetString(buffer, 0, pong.Count));
+
+		byte[] huge = new byte[70 * 1024];
+		Array.Fill(huge, (byte)'a');
+		await socket.SendAsync(huge.AsMemory(), WebSocketMessageType.Text, true, CancellationToken.None);
+		ValueWebSocketReceiveResult closed = await socket.ReceiveAsync(buffer.AsMemory(), CancellationToken.None);
+		Assert.Equal(WebSocketMessageType.Close, closed.MessageType);
+	}
 }

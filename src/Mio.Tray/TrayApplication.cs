@@ -59,12 +59,12 @@ internal sealed class TrayApplication : ApplicationContext {
 			PublicUrl,
 			Territory,
 			FetchStatusAsync,
-			OpenAsync,
+			() => UiAsync(OpenAsync),
 			string.IsNullOrWhiteSpace(PublicUrl) ? null : () => Open(PublicUrl),
 			string.IsNullOrWhiteSpace(Territory) ? null : () => { Directory.CreateDirectory(Territory); Open(Territory); },
-			RestartChildAsync,
+			() => UiAsync(RestartChildAsync),
 			OpenLogs,
-			QuitAsync);
+			() => UiAsync(QuitAsync));
 
 		var open_item = new ToolStripMenuItem("打开本机 WebUI", null, async (_, _) => await UiAsync(OpenAsync)) {
 			Font = new Font("Microsoft YaHei UI", 9.3f, FontStyle.Bold)
@@ -95,7 +95,10 @@ internal sealed class TrayApplication : ApplicationContext {
 		};
 		Icon.MouseClick += async (_, e) => {
 			if (e.Button == MouseButtons.Left) {
-				await Popup.ToggleNearTrayAsync();
+				try {
+					await Popup.ToggleNearTrayAsync();
+				}
+				catch { }
 			}
 		};
 		Icon.DoubleClick += async (_, _) => {
@@ -111,7 +114,12 @@ internal sealed class TrayApplication : ApplicationContext {
 				Child = null;
 				StatusAuthenticated = false;
 				if (restart) {
-					StartChild();
+					try {
+						StartChild();
+					}
+					catch (Exception error) {
+						Icon.ShowBalloonTip(3500, "ProjectMio 宿主重启失败", error.Message, ToolTipIcon.Error);
+					}
 				}
 				else if (code != 0) {
 					Icon.ShowBalloonTip(3500, "ProjectMio 宿主已停止", $"宿主退出（代码 {code}），可从托盘点击「重启宿主」。", ToolTipIcon.Warning);
@@ -184,20 +192,33 @@ internal sealed class TrayApplication : ApplicationContext {
 	private async Task AutoOpenOnStartAsync() {
 		string secret = Path.Combine(State, "tray.secret");
 		DateTime deadline = DateTime.UtcNow.AddSeconds(15);
-		while (DateTime.UtcNow < deadline && Child is { HasExited: false }) {
+		while (DateTime.UtcNow < deadline) {
+			bool running;
+			try {
+				Process? child = Child;
+				running = child is not null && !child.HasExited;
+			}
+			catch (ObjectDisposedException) {
+				running = false;
+			}
+			if (!running) {
+				return;
+			}
+			bool ready = false;
 			try {
 				if (File.Exists(secret)) {
 					using HttpResponseMessage probe = await Client.GetAsync("/api/auth/bootstrap-status");
-					if (probe.IsSuccessStatusCode) {
-						HeaderItem.Text = $"御坂澪 · 运行中 (:{Port})";
-						Icon.ShowBalloonTip(2500, "御坂澪已上线", "左键单击托盘看状态，双击随时打开工作台。", ToolTipIcon.Info);
-						await OpenAsync();
-						return;
-					}
+					ready = probe.IsSuccessStatusCode;
 				}
 			}
 			catch {
 				// Host is still starting up.
+			}
+			if (ready) {
+				HeaderItem.Text = $"御坂澪 · 运行中 (:{Port})";
+				Icon.ShowBalloonTip(2500, "御坂澪已上线", "左键单击托盘看状态，双击随时打开工作台。", ToolTipIcon.Info);
+				await UiAsync(OpenAsync);
+				return;
 			}
 			await Task.Delay(350);
 		}
@@ -276,8 +297,22 @@ internal sealed class TrayApplication : ApplicationContext {
 		Child = null;
 		if (child is not null) {
 			using (child) {
-				child.StandardInput.Close();
-				await child.WaitForExitAsync();
+				try {
+					child.StandardInput.Close();
+				}
+				catch { }
+				using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+				try {
+					await child.WaitForExitAsync(timeout.Token);
+				}
+				catch (OperationCanceledException) {
+					try {
+						if (!child.HasExited) {
+							child.Kill(true);
+						}
+					}
+					catch { }
+				}
 			}
 		}
 	}

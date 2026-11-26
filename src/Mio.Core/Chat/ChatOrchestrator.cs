@@ -128,6 +128,9 @@ public sealed class ChatOrchestrator(Database db, RuntimeConfig config, QuotaSer
 						batch.Add(item.DeepClone());
 					}
 					lane.Pending.RemoveRange(0, batch.Count);
+					if (lane.Pending.Count > 0) {
+						lane.First = Stopwatch.GetTimestamp();
+					}
 					lane.Receipts.Remove(conversation, out JsonArray? previous);
 					receipts = previous ?? [];
 					active = CancellationTokenSource.CreateLinkedTokenSource(Shutdown.Token);
@@ -149,7 +152,7 @@ public sealed class ChatOrchestrator(Database db, RuntimeConfig config, QuotaSer
 				TurnContext completed = await RunAsync(conversation, batch, receipts, active.Token);
 				JsonArray sent = completed.Sent;
 				lock (Sync) {
-					if (active.IsCancellationRequested) {
+					if (completed.StopReason == "interrupted") {
 						foreach (JsonNode? receipt in sent) {
 							receipts.Add(receipt?.DeepClone());
 						}
@@ -160,8 +163,18 @@ public sealed class ChatOrchestrator(Database db, RuntimeConfig config, QuotaSer
 			catch (OperationCanceledException) when (Shutdown.IsCancellationRequested) {
 				return;
 			}
-			catch {
-				// Prevent unexpected errors outside ExecuteAsync from killing the lane consumer loop.
+			catch (Exception error) {
+				try {
+					using SqlSession session = db.Open();
+					foreach (JsonNode? item in batch.Where(item => item?["message_id"] is not null)) {
+						session.Execute("UPDATE messages SET status='failed' WHERE message_id=$p0 AND status='queued'", item!["message_id"]);
+						sink.ConversationEvent("message.updated", conversation, new { ConversationId = conversation, MessageId = item["message_id"], Status = "failed", Deliveries = Array.Empty<object>() });
+					}
+					audit.RecordSystem("chat.lane_error", "conversation", conversation, $"消息消费循环异常：{error.Message}", new JsonObject { ["scope"] = scope, ["error"] = error.Message });
+				}
+				catch {
+					// Never allow audit/cleanup failure to kill the lane consumer loop.
+				}
 			}
 			finally {
 				lock (Sync) {
@@ -236,12 +249,24 @@ public sealed class ChatOrchestrator(Database db, RuntimeConfig config, QuotaSer
 		}
 		using var turn_cts = CancellationTokenSource.CreateLinkedTokenSource(token);
 		var tool_gate = new SemaphoreSlim(1);
+		var calls_sync = new Lock();
 		int ended = 0;
 		async Task<JsonNode?> InvokeAsync(string name, JsonObject args, CancellationToken call_token) {
-			using var linked = CancellationTokenSource.CreateLinkedTokenSource(turn_cts.Token, call_token);
-			await tool_gate.WaitAsync(linked.Token);
 			if (Volatile.Read(ref ended) != 0) {
-				tool_gate.Release();
+				throw new OperationCanceledException(call_token);
+			}
+			using var linked = CancellationTokenSource.CreateLinkedTokenSource(turn_cts.Token, call_token);
+			try {
+				await tool_gate.WaitAsync(linked.Token);
+			}
+			catch (ObjectDisposedException) {
+				throw new OperationCanceledException(linked.Token);
+			}
+			if (Volatile.Read(ref ended) != 0) {
+				try {
+					tool_gate.Release();
+				}
+				catch (ObjectDisposedException) { }
 				throw new OperationCanceledException(linked.Token);
 			}
 			TurnContext.Ambient.Value = turn;
@@ -259,13 +284,22 @@ public sealed class ChatOrchestrator(Database db, RuntimeConfig config, QuotaSer
 			}
 			finally {
 				call["duration_ms"] = (long)Stopwatch.GetElapsedTime(start).TotalMilliseconds;
-				if (Volatile.Read(ref ended) == 0) {
-					turn.Calls.Add(call);
+				JsonNode? snapshot = null;
+				lock (calls_sync) {
+					if (Volatile.Read(ref ended) == 0) {
+						turn.Calls.Add(call);
+						snapshot = turn.Calls.DeepClone();
+					}
+				}
+				if (snapshot is not null) {
 					using SqlSession update = db.Open();
-					update.Execute("UPDATE turn_traces SET tool_calls_json=$p1 WHERE trace_id=$p0", turn.TraceId, turn.Calls);
+					update.Execute("UPDATE turn_traces SET tool_calls_json=$p1 WHERE trace_id=$p0", turn.TraceId, snapshot);
 				}
 				TurnContext.Ambient.Value = null;
-				tool_gate.Release();
+				try {
+					tool_gate.Release();
+				}
+				catch (ObjectDisposedException) { }
 				if (Volatile.Read(ref ended) == 0) {
 					Status("thinking");
 				}
@@ -286,16 +320,21 @@ public sealed class ChatOrchestrator(Database db, RuntimeConfig config, QuotaSer
 				TraceId = turn.TraceId, Scope = turn.Scope, Tools = tools, InvokeAsync = InvokeAsync,
 				Status = Status,
 				ObserveTool = update => {
-					string id = update.Required("toolCallId");
-					if (!acp_calls.TryGetValue(id, out JsonObject? call)) {
-						acp_calls[id] = call = new JsonObject { ["source"] = "acp", ["tool_call_id"] = id };
-					}
-					foreach ((string key, JsonNode? value) in update) {
-						call[key] = value?.DeepClone();
+					lock (calls_sync) {
+						string id = update.Required("toolCallId");
+						if (!acp_calls.TryGetValue(id, out JsonObject? call)) {
+							acp_calls[id] = call = new JsonObject { ["source"] = "acp", ["tool_call_id"] = id };
+						}
+						foreach ((string key, JsonNode? value) in update) {
+							call[key] = value?.DeepClone();
+						}
 					}
 				},
 				BuildInput = (id, fresh) => builder.Build(turn, tools, id, fresh, receipts, previous_unsent),
-				RecordInput = payload => session.Execute("UPDATE turn_traces SET model_input_json=json_set(model_input_json,'$.requests',json_insert(coalesce(json_extract(model_input_json,'$.requests'),'[]'),'$[#]',json($p1))) WHERE trace_id=$p0", turn.TraceId, payload)
+				RecordInput = payload => {
+					using SqlSession record_session = db.Open();
+					record_session.Execute("UPDATE turn_traces SET model_input_json=json_set(model_input_json,'$.requests',json_insert(coalesce(json_extract(model_input_json,'$.requests'),'[]'),'$[#]',json($p1))) WHERE trace_id=$p0", turn.TraceId, payload);
+				}
 			};
 			TurnResult result = await engine.RunTurnAsync(request, turn_cts.Token);
 			token.ThrowIfCancellationRequested();
@@ -311,9 +350,10 @@ public sealed class ChatOrchestrator(Database db, RuntimeConfig config, QuotaSer
 			failure = error.Message;
 		}
 		finally {
+			turn.StopReason = stop;
+			Volatile.Write(ref ended, 1);
 			await turn_cts.CancelAsync();
 			bool drained = await tool_gate.WaitAsync(ToolDrainTimeout);
-			Volatile.Write(ref ended, 1);
 			if (drained) {
 				tool_gate.Release();
 				tool_gate.Dispose();
@@ -321,11 +361,15 @@ public sealed class ChatOrchestrator(Database db, RuntimeConfig config, QuotaSer
 			else {
 				audit.RecordSystem("turn.tool_drain_timeout", "turn_trace", turn.TraceId, $"工具调用清理超时（>{(int)ToolDrainTimeout.TotalSeconds}s），已强制结束回合", new JsonObject { ["conversation_id"] = conversation_id, ["scope"] = turn.Scope, ["stop_reason"] = stop, ["sent_count"] = turn.Sent.Count });
 			}
-			foreach (JsonObject call in acp_calls.Values) {
-				turn.Calls.Add(call);
+			JsonNode final_calls;
+			lock (calls_sync) {
+				foreach (JsonObject call in acp_calls.Values) {
+					turn.Calls.Add(call);
+				}
+				final_calls = turn.Calls.DeepClone();
 			}
 			TurnContext.Ambient.Value = null;
-			session.Execute("UPDATE turn_traces SET completed_at=$p1,tool_calls_json=$p2,output_messages_json=$p3,stop_reason=$p4,error_message=$p5 WHERE trace_id=$p0", turn.TraceId, db.Now, turn.Calls, JsonSerializer.Serialize(turn.Sent.Select(receipt => (string?)receipt?["text"])), stop, failure);
+			session.Execute("UPDATE turn_traces SET completed_at=$p1,tool_calls_json=$p2,output_messages_json=$p3,stop_reason=$p4,error_message=$p5 WHERE trace_id=$p0", turn.TraceId, db.Now, final_calls, JsonSerializer.Serialize(turn.Sent.Select(receipt => (string?)receipt?["text"])), stop, failure);
 			if (failure is null && stop is not ("interrupted" or "quota_exceeded") && unsent_text is not null) {
 				string preview = unsent_text.Length > 200 ? unsent_text[..200] + "…" : unsent_text;
 				audit.RecordMio("turn.unsent_text", "turn_trace", turn.TraceId, $"回合未调用 send_message，产生未发出正文（{unsent_text.Length} 字）", new JsonObject {

@@ -20,7 +20,7 @@ internal static class MioTheme {
 
 	internal static Icon LoadAppIcon() {
 		using Stream? stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("Mio.Tray.Assets.mio.ico");
-		return stream is not null ? new Icon(stream) : SystemIcons.Application;
+		return stream is not null ? new Icon(stream) : (Icon)SystemIcons.Application.Clone();
 	}
 
 	internal static Image? LoadAvatar() {
@@ -48,7 +48,7 @@ internal static class MioTheme {
 		g.InterpolationMode = InterpolationMode.HighQualityBicubic;
 		using var clip = new GraphicsPath();
 		clip.AddEllipse(bounds);
-		Region previous = g.Clip;
+		using Region previous = g.Clip;
 		g.SetClip(clip, CombineMode.Intersect);
 		int min = Math.Min(image.Width, image.Height);
 		var src = new Rectangle((image.Width - min) / 2, (image.Height - min) / 2, min, min);

@@ -10,6 +10,7 @@ internal sealed class StatusPopupForm : Form {
 	private readonly Label EngineLine = new();
 	private readonly Label UsageLine = new();
 	private readonly FlowLayoutPanel ChannelsPanel = new();
+	private readonly Font ChannelFont = new("Microsoft YaHei UI", 8.5f);
 	private readonly Func<Task<JsonObject?>> FetchStatus;
 	private readonly Func<Task> OpenWebUi;
 	private readonly Action? OpenPublicUrl;
@@ -18,6 +19,7 @@ internal sealed class StatusPopupForm : Form {
 	private readonly Action OpenLogs;
 	private readonly Func<Task> QuitApp;
 	private readonly string PortLabel;
+	private bool Refreshing;
 
 	internal StatusPopupForm(
 		Icon app_icon,
@@ -148,20 +150,20 @@ internal sealed class StatusPopupForm : Form {
 			row.Controls.Add(CreateSmallButton("澪的领地", () => { Hide(); OpenTerritory(); }));
 		}
 		row.Controls.Add(CreateSmallButton("日志目录", () => { Hide(); OpenLogs(); }));
-		row.Controls.Add(CreateSmallButton("重启宿主", async () => { Hide(); await RestartHost(); }));
+		row.Controls.Add(CreateSmallAsyncButton("重启宿主", async () => { Hide(); await RestartHost(); }));
 
 		var quit = new LinkLabel {
 			Text = "完整退出 ProjectMio",
 			LinkColor = MioTheme.Danger,
 			ActiveLinkColor = MioTheme.Danger,
 			LinkBehavior = LinkBehavior.HoverUnderline,
-			Font = new Font("Microsoft YaHei UI", 8.5f),
+			Font = ChannelFont,
 			AutoSize = true,
 			Location = new Point(ClientSize.Width - 134, 290)
 		};
 		quit.Click += async (_, _) => {
 			Hide();
-			await QuitApp();
+			await RunSafeAsync(QuitApp);
 		};
 
 		body.Controls.Add(info_card);
@@ -195,63 +197,89 @@ internal sealed class StatusPopupForm : Form {
 	}
 
 	private async Task RefreshStatusAsync() {
-		Subtitle.Text = $"正在刷新 · {PortLabel}";
-		JsonObject? status = await FetchStatus();
-		if (IsDisposed) {
+		if (Refreshing) {
 			return;
 		}
-		if (status is null) {
-			Subtitle.Text = $"宿主启动中或未连接 · {PortLabel}";
-			EngineLine.Text = "模型内核：等待宿主就绪…";
-			UsageLine.Text = "提示：请稍等数秒或点击下方重启宿主";
-			ChannelsPanel.Controls.Clear();
-			return;
-		}
-		JsonObject? host = status["host"] as JsonObject;
-		JsonObject? engine = status["engine"] as JsonObject;
-		JsonObject? usage = status["usage_today"] as JsonObject;
-		long uptime = (long?)host?["uptime_sec"] ?? 0;
-		long mem = (long?)host?["memory_mib"] ?? 0;
-		Subtitle.Text = $"运行中 · {PortLabel} · {FormatUptime(uptime)} · {mem} MiB";
+		Refreshing = true;
+		try {
+			Subtitle.Text = $"正在刷新 · {PortLabel}";
+			JsonObject? status = await FetchStatus();
+			if (IsDisposed) {
+				return;
+			}
+			if (status is null) {
+				Subtitle.Text = $"宿主启动中或未连接 · {PortLabel}";
+				EngineLine.Text = "模型内核：等待宿主就绪…";
+				UsageLine.Text = "提示：请稍等数秒或点击下方重启宿主";
+				ClearChannels();
+				return;
+			}
+			JsonObject? host = status["host"] as JsonObject;
+			JsonObject? engine = status["engine"] as JsonObject;
+			JsonObject? usage = status["usage_today"] as JsonObject;
+			long uptime = (long?)host?["uptime_sec"] ?? 0;
+			long mem = (long?)host?["memory_mib"] ?? 0;
+			Subtitle.Text = $"运行中 · {PortLabel} · {FormatUptime(uptime)} · {mem} MiB";
 
-		bool ready = (bool?)engine?["ready"] ?? false;
-		string eng_name = engine?["name"]?.ToString() ?? "engine";
-		string stage = engine?["stage"]?.ToString() ?? "idle";
-		EngineLine.Text = $"模型内核：{eng_name} · {(ready ? "就绪" : "未就绪")} ({stage})";
+			bool ready = (bool?)engine?["ready"] ?? false;
+			string eng_name = engine?["name"]?.ToString() ?? "engine";
+			string stage = engine?["stage"]?.ToString() ?? "idle";
+			EngineLine.Text = $"模型内核：{eng_name} · {(ready ? "就绪" : "未就绪")} ({stage})";
 
-		long chats = (long?)usage?["chat_calls"] ?? 0;
-		long init_calls = (long?)usage?["initiative_calls"] ?? 0;
-		long mem_calls = (long?)usage?["memory_consolidation_calls"] ?? 0;
-		UsageLine.Text = $"今日对话 {chats} 次 · 自主 {init_calls} 次 · 记忆整理 {mem_calls} 次";
+			long chats = (long?)usage?["chat_calls"] ?? 0;
+			long init_calls = (long?)usage?["initiative_calls"] ?? 0;
+			long mem_calls = (long?)usage?["memory_consolidation_calls"] ?? 0;
+			UsageLine.Text = $"今日对话 {chats} 次 · 自主 {init_calls} 次 · 记忆整理 {mem_calls} 次";
 
-		ChannelsPanel.Controls.Clear();
-		if (status["channels"] is JsonArray channels && channels.Count > 0) {
-			foreach (JsonNode? item in channels) {
-				if (item is not JsonObject ch) {
-					continue;
+			ClearChannels();
+			if (status["channels"] is JsonArray channels && channels.Count > 0) {
+				foreach (JsonNode? item in channels) {
+					if (item is not JsonObject ch) {
+						continue;
+					}
+					string name = ch["display_name"]?.ToString() ?? ch["channel_id"]?.ToString() ?? "plugin";
+					string state = ch["state"]?.ToString() ?? "offline";
+					string detail = ch["detail"]?.ToString() ?? state;
+					Color dot = state == "connected" ? MioTheme.Ok : state == "reconnecting" ? MioTheme.Warn : MioTheme.Mute;
+					var line = new Label {
+						Text = $"●  {name}：{detail}",
+						ForeColor = dot == MioTheme.Ok ? MioTheme.Ink : MioTheme.InkMuted,
+						Font = ChannelFont,
+						AutoSize = false,
+						Size = new Size(ChannelsPanel.Width - 16, 22),
+						AutoEllipsis = true
+					};
+					ChannelsPanel.Controls.Add(line);
 				}
-				string name = ch["display_name"]?.ToString() ?? ch["channel_id"]?.ToString() ?? "plugin";
-				string state = ch["state"]?.ToString() ?? "offline";
-				string detail = ch["detail"]?.ToString() ?? state;
-				Color dot = state == "connected" ? MioTheme.Ok : state == "reconnecting" ? MioTheme.Warn : MioTheme.Mute;
-				var line = new Label {
-					Text = $"●  {name}：{detail}",
-					ForeColor = dot == MioTheme.Ok ? MioTheme.Ink : MioTheme.InkMuted,
-					Font = new Font("Microsoft YaHei UI", 8.5f),
-					AutoSize = false,
-					Size = new Size(ChannelsPanel.Width - 16, 22),
-					AutoEllipsis = true
-				};
-				ChannelsPanel.Controls.Add(line);
+			}
+			else {
+				ChannelsPanel.Controls.Add(new Label {
+					Text = "当前仅运行 WebUI 核心，未挂载外部插件",
+					ForeColor = MioTheme.InkMuted,
+					Font = ChannelFont,
+					AutoSize = true
+				});
 			}
 		}
-		else {
-			ChannelsPanel.Controls.Add(new Label {
-				Text = "当前仅运行 WebUI 核心，未挂载外部插件",
-				ForeColor = MioTheme.InkMuted,
-				Font = new Font("Microsoft YaHei UI", 8.5f),
-				AutoSize = true
-			});
+		finally {
+			Refreshing = false;
+		}
+	}
+
+	private void ClearChannels() {
+		while (ChannelsPanel.Controls.Count > 0) {
+			Control child = ChannelsPanel.Controls[0];
+			ChannelsPanel.Controls.RemoveAt(0);
+			child.Dispose();
+		}
+	}
+
+	private static async Task RunSafeAsync(Func<Task> action) {
+		try {
+			await action();
+		}
+		catch {
+			// TrayApplication.UiAsync already surfaces errors; never let async void crash the WinForms loop.
 		}
 	}
 
@@ -276,17 +304,17 @@ internal sealed class StatusPopupForm : Form {
 		btn.FlatAppearance.BorderSize = primary ? 0 : 1;
 		btn.FlatAppearance.BorderColor = MioTheme.Line;
 		btn.FlatAppearance.MouseOverBackColor = primary ? MioTheme.OceanDeep : MioTheme.SkySoft;
-		btn.Click += async (_, _) => await on_click();
+		btn.Click += async (_, _) => await RunSafeAsync(on_click);
 		return btn;
 	}
 
-	private static Button CreateSmallButton(string text, Action on_click) {
+	private Button CreateSmallButton(string text, Action on_click) {
 		var btn = new Button {
 			Text = text,
 			FlatStyle = FlatStyle.Flat,
 			BackColor = MioTheme.Card,
 			ForeColor = MioTheme.Ink,
-			Font = new Font("Microsoft YaHei UI", 8.5f),
+			Font = ChannelFont,
 			Size = new Size(80, 28),
 			Margin = new Padding(2, 2, 4, 2),
 			Cursor = Cursors.Hand
@@ -296,6 +324,32 @@ internal sealed class StatusPopupForm : Form {
 		btn.FlatAppearance.MouseOverBackColor = MioTheme.SkySoft;
 		btn.Click += (_, _) => on_click();
 		return btn;
+	}
+
+	private Button CreateSmallAsyncButton(string text, Func<Task> on_click) {
+		var btn = new Button {
+			Text = text,
+			FlatStyle = FlatStyle.Flat,
+			BackColor = MioTheme.Card,
+			ForeColor = MioTheme.Ink,
+			Font = ChannelFont,
+			Size = new Size(80, 28),
+			Margin = new Padding(2, 2, 4, 2),
+			Cursor = Cursors.Hand
+		};
+		btn.FlatAppearance.BorderSize = 1;
+		btn.FlatAppearance.BorderColor = MioTheme.Line;
+		btn.FlatAppearance.MouseOverBackColor = MioTheme.SkySoft;
+		btn.Click += async (_, _) => await RunSafeAsync(on_click);
+		return btn;
+	}
+
+	protected override void Dispose(bool disposing) {
+		if (disposing) {
+			ClearChannels();
+			ChannelFont.Dispose();
+		}
+		base.Dispose(disposing);
 	}
 
 	private static string FormatUptime(long seconds) {
