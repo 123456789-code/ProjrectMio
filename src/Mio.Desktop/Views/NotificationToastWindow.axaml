@@ -1,0 +1,77 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="Mio.Desktop.Views.NotificationToastWindow"
+        Width="360"
+        SizeToContent="Height"
+        CanResize="False"
+        WindowDecorations="None"
+        ExtendClientAreaToDecorationsHint="True"
+        Topmost="True"
+        ShowInTaskbar="False"
+        ShowActivated="False"
+        TransparencyLevelHint="Transparent"
+        Background="Transparent">
+	<Border Margin="8"
+	        Padding="14,12"
+	        CornerRadius="14"
+	        Background="{DynamicResource ArcSurfaceElevatedBrush}"
+	        BorderBrush="{DynamicResource ArcBorderBrush}"
+	        BorderThickness="1"
+	        BoxShadow="0 8 24 0 #40000000"
+	        Cursor="Hand"
+	        PointerPressed="OnCardPressed"
+	        PointerEntered="OnCardPointerEntered"
+	        PointerExited="OnCardPointerExited">
+		<Grid ColumnDefinitions="44,*,Auto" RowDefinitions="Auto,Auto,Auto">
+			<Border Grid.RowSpan="2"
+			        Width="40"
+			        Height="40"
+			        CornerRadius="20"
+			        ClipToBounds="True"
+			        VerticalAlignment="Top"
+			        Margin="0,2,10,0">
+				<Image Source="avares://Mio.Desktop/Assets/mio-avatar.jpg" Stretch="UniformToFill" />
+			</Border>
+
+			<StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+				<TextBlock x:Name="TitleText"
+				           FontSize="13.5"
+				           FontWeight="SemiBold"
+				           Text="御坂澪" />
+				<TextBlock x:Name="TimeText"
+				           FontSize="11"
+				           Opacity="0.6"
+				           VerticalAlignment="Center"
+				           Text="刚刚" />
+			</StackPanel>
+
+			<Button Grid.Column="2"
+			        Content="✕"
+			        FontSize="11"
+			        Padding="6,2"
+			        Background="Transparent"
+			        BorderThickness="0"
+			        Click="OnCloseClicked" />
+
+			<TextBlock Grid.Row="1"
+			           Grid.Column="1"
+			           Grid.ColumnSpan="2"
+			           x:Name="BodyText"
+			           Margin="0,4,0,0"
+			           FontSize="12.5"
+			           Opacity="0.88"
+			           TextWrapping="Wrap"
+			           MaxLines="3"
+			           TextTrimming="CharacterEllipsis" />
+
+			<TextBlock Grid.Row="2"
+			           Grid.Column="1"
+			           Grid.ColumnSpan="2"
+			           x:Name="HintText"
+			           Margin="0,6,0,0"
+			           FontSize="11"
+			           Opacity="0.55"
+			           Text="点击打开对话窗口" />
+		</Grid>
+	</Border>
+</Window>

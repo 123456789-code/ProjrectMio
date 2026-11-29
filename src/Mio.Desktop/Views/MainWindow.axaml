@@ -1,0 +1,307 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:arc="https://github.com/AIDotNet/TKCode.Arc"
+        x:Class="Mio.Desktop.Views.MainWindow"
+        Width="1120"
+        Height="760"
+        MinWidth="760"
+        MinHeight="540"
+        Icon="avares://Mio.Desktop/Assets/mio.ico"
+        WindowStartupLocation="CenterScreen"
+        Title="御坂澪 · ProjectMio">
+	<Grid ColumnDefinitions="Auto,*,Auto">
+		<!-- 左侧会话列表栏（可折叠） -->
+		<Border x:Name="SidebarBorder"
+		        Grid.Column="0"
+		        Width="256"
+		        BorderBrush="{DynamicResource ArcBorderBrush}"
+		        BorderThickness="0,0,1,0">
+			<Grid RowDefinitions="Auto,*,Auto">
+				<!-- 品牌头部 -->
+				<Border Padding="14,12" BorderBrush="{DynamicResource ArcBorderBrush}" BorderThickness="0,0,0,1">
+					<Grid ColumnDefinitions="36,*,Auto">
+						<Border Width="34" Height="34" CornerRadius="17" ClipToBounds="True" Margin="0,0,10,0">
+							<Image Source="avares://Mio.Desktop/Assets/mio-avatar.jpg" Stretch="UniformToFill" />
+						</Border>
+						<StackPanel Grid.Column="1" VerticalAlignment="Center">
+							<TextBlock Text="御坂澪" FontSize="14.5" FontWeight="SemiBold" />
+							<TextBlock x:Name="SidebarConnectionText" Text="连接中…" FontSize="11.5" Opacity="0.65" />
+						</StackPanel>
+						<Button Grid.Column="2"
+						        Content="刷新"
+						        Padding="8,4"
+						        FontSize="12"
+						        Click="OnRefreshConversationsClicked" />
+					</Grid>
+				</Border>
+
+				<!-- 会话列表 -->
+				<ListBox x:Name="ConversationList"
+				         Grid.Row="1"
+				         Margin="6"
+				         SelectionChanged="OnConversationSelectionChanged">
+					<ListBox.ItemTemplate>
+						<DataTemplate>
+							<Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto" Margin="4,4">
+								<StackPanel Orientation="Horizontal" Spacing="6">
+									<TextBlock Text="{Binding Title}" FontWeight="SemiBold" FontSize="13" TextTrimming="CharacterEllipsis" />
+									<Border Padding="5,1" CornerRadius="6" Background="#223B82F6" VerticalAlignment="Center">
+										<TextBlock Text="{Binding ChannelLabel}" FontSize="10.5" Opacity="0.85" />
+									</Border>
+								</StackPanel>
+								<TextBlock Grid.Column="1" Text="{Binding TimeLabel}" FontSize="11" Opacity="0.55" VerticalAlignment="Center" />
+								<TextBlock Grid.Row="1"
+								           Grid.ColumnSpan="2"
+								           Margin="0,3,0,0"
+								           Text="{Binding Preview}"
+								           FontSize="11.5"
+								           Opacity="0.68"
+								           TextTrimming="CharacterEllipsis"
+								           MaxLines="1" />
+							</Grid>
+						</DataTemplate>
+					</ListBox.ItemTemplate>
+				</ListBox>
+
+				<!-- 左下角快捷操作 -->
+				<Border Grid.Row="2" Padding="10,8" BorderBrush="{DynamicResource ArcBorderBrush}" BorderThickness="0,1,0,0">
+					<Grid ColumnDefinitions="*,*">
+						<Button Grid.Column="0" Content="运行状态" Margin="0,0,4,0" HorizontalAlignment="Stretch" Click="OnOpenStatusDrawerClicked" />
+						<Button Grid.Column="1" Content="设置" Margin="4,0,0,0" HorizontalAlignment="Stretch" Click="OnOpenSettingsDrawerClicked" />
+					</Grid>
+				</Border>
+			</Grid>
+		</Border>
+
+		<!-- 中间主对话区 -->
+		<Grid Grid.Column="1" RowDefinitions="Auto,Auto,Auto,Auto,*,Auto">
+			<!-- 顶部工具栏 -->
+			<Border Grid.Row="0" Padding="12,10" BorderBrush="{DynamicResource ArcBorderBrush}" BorderThickness="0,0,0,1">
+				<Grid ColumnDefinitions="Auto,*,Auto">
+					<StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+						<Button x:Name="ToggleSidebarButton" Content="☰" Padding="8,4" ToolTip.Tip="展开/收起会话栏" Click="OnToggleSidebarClicked" />
+						<TextBlock x:Name="CurrentConversationTitle" Text="御坂澪" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center" />
+						<Border x:Name="MioStatePill" Padding="8,3" CornerRadius="10" Background="#1F3B82F6" VerticalAlignment="Center">
+							<TextBlock x:Name="MioStateText" Text="连接中…" FontSize="11.5" />
+						</Border>
+					</StackPanel>
+
+					<StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+						<Button x:Name="ApprovalsButton" Content="审批" Padding="10,5" Click="OnOpenApprovalsDrawerClicked" />
+						<Button x:Name="TraceButton" Content="Trace" Padding="10,5" ToolTip.Tip="查看最近一轮模型思考与工具调用" Click="OnOpenLatestTraceClicked" />
+						<ToggleButton x:Name="PinTopButton" Content="置顶" Padding="10,5" Click="OnPinTopToggled" />
+						<Button Content="WebUI" Padding="10,5" ToolTip.Tip="在浏览器免密打开完整 WebUI 后台" Click="OnOpenWebUiClicked" />
+					</StackPanel>
+				</Grid>
+			</Border>
+
+			<!-- 服务端离线提示条（桌面端与服务端独立） -->
+			<Border x:Name="OfflineBanner"
+			        Grid.Row="1"
+			        IsVisible="False"
+			        Padding="12,8"
+			        Background="#28EF4444"
+			        BorderBrush="#55EF4444"
+			        BorderThickness="0,0,0,1">
+				<Grid ColumnDefinitions="*,Auto,Auto">
+					<TextBlock x:Name="OfflineBannerText"
+					           Text="未连接到本机 Mio.Host 服务端（桌面端与服务端独立运行）"
+					           VerticalAlignment="Center"
+					           FontSize="12.5" />
+					<Button Grid.Column="1" Content="重新连接" Margin="8,0,0,0" Click="OnReconnectHostClicked" />
+					<Button Grid.Column="2" Content="后台启动宿主" Margin="6,0,0,0" Click="OnStartIndependentHostClicked" />
+				</Grid>
+			</Border>
+
+			<!-- 待审批提醒横幅 -->
+			<Border x:Name="ApprovalBanner"
+			        Grid.Row="2"
+			        IsVisible="False"
+			        Padding="12,8"
+			        Background="#28F59E0B"
+			        BorderBrush="#55F59E0B"
+			        BorderThickness="0,0,0,1">
+				<Grid ColumnDefinitions="*,Auto">
+					<TextBlock x:Name="ApprovalBannerText"
+					           Text="澪正在等待你的工具权限审批"
+					           VerticalAlignment="Center"
+					           FontWeight="SemiBold"
+					           FontSize="12.5" />
+					<Button Grid.Column="1" Content="立即处理" Click="OnOpenApprovalsDrawerClicked" />
+				</Grid>
+			</Border>
+
+			<!-- 历史分页 & 搜索条 -->
+			<Border Grid.Row="3" Padding="12,6" BorderBrush="{DynamicResource ArcBorderBrush}" BorderThickness="0,0,0,1">
+				<Grid ColumnDefinitions="Auto,*,Auto,Auto">
+					<Button x:Name="LoadOlderButton"
+					        Content="加载更早消息"
+					        IsVisible="False"
+					        Padding="8,4"
+					        FontSize="12"
+					        Margin="0,0,8,0"
+					        Click="OnLoadOlderClicked" />
+					<TextBox x:Name="SearchBox"
+					         Grid.Column="1"
+					         PlaceholderText="搜索当前会话历史消息…（回车搜索）"
+					         KeyDown="OnSearchBoxKeyDown" />
+					<Button Grid.Column="2" Content="搜索" Margin="6,0,0,0" Padding="10,4" Click="OnSearchClicked" />
+					<Button x:Name="PasteImageButton"
+					        Grid.Column="3"
+					        Content="粘贴剪贴板图片"
+					        Margin="6,0,0,0"
+					        Padding="10,4"
+					        ToolTip.Tip="把刚截的图直接发给澪（也支持 Ctrl+V）"
+					        Click="OnPasteClipboardImageClicked" />
+				</Grid>
+			</Border>
+
+			<!-- 核心对话流（TKCode.Arc.Markdown ChatThread） -->
+			<arc:ChatThread x:Name="ChatThreadControl"
+			                Grid.Row="4"
+			                Margin="0"
+			                MessageFormat="Markdown"
+			                IsAttachmentEnabled="True"
+			                IsComposerVisible="True"
+			                Placeholder="和澪聊点什么…（Enter 发送，Shift+Enter 换行，支持拖拽文件或粘贴截图）" />
+
+			<!-- 底部实时状态 / 未发送思考提示条 -->
+			<Border x:Name="FooterStatusBar"
+			        Grid.Row="5"
+			        IsVisible="False"
+			        Padding="12,6"
+			        BorderBrush="{DynamicResource ArcBorderBrush}"
+			        BorderThickness="0,1,0,0">
+				<Grid ColumnDefinitions="*,Auto">
+					<TextBlock x:Name="FooterStatusText" FontSize="12" Opacity="0.8" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+					<Button Grid.Column="1" Content="关闭" FontSize="11" Padding="6,2" Click="OnDismissFooterStatusClicked" />
+				</Grid>
+			</Border>
+		</Grid>
+
+		<!-- 右侧滑出抽屉（审批 / 状态 / 设置 / Trace） -->
+		<Border x:Name="RightDrawerBorder"
+		        Grid.Column="2"
+		        Width="350"
+		        IsVisible="False"
+		        BorderBrush="{DynamicResource ArcBorderBrush}"
+		        BorderThickness="1,0,0,0">
+			<Grid RowDefinitions="Auto,*">
+				<Border Padding="14,10" BorderBrush="{DynamicResource ArcBorderBrush}" BorderThickness="0,0,0,1">
+					<Grid ColumnDefinitions="*,Auto">
+						<TextBlock x:Name="DrawerTitleText" Text="面板" FontSize="14.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+						<Button Grid.Column="1" Content="✕" Padding="8,3" Click="OnCloseDrawerClicked" />
+					</Grid>
+				</Border>
+
+				<ScrollViewer Grid.Row="1" Padding="14,12">
+					<StackPanel Spacing="12">
+						<!-- 1) 审批抽屉 -->
+						<StackPanel x:Name="ApprovalsPanel" IsVisible="False" Spacing="10">
+							<Border Padding="10" CornerRadius="10" BorderBrush="{DynamicResource ArcBorderBrush}" BorderThickness="1">
+								<StackPanel Spacing="8">
+									<TextBlock Text="限时自动批准窗口" FontWeight="SemiBold" FontSize="13" />
+									<TextBlock x:Name="AutoWindowStatusText" Text="当前未开启" FontSize="12" Opacity="0.75" TextWrapping="Wrap" />
+									<StackPanel Orientation="Horizontal" Spacing="6">
+										<Button x:Name="EnableAutoWindow30Btn" Content="开启 30 分钟" FontSize="12" Click="OnEnableAutoWindow30Clicked" />
+										<Button x:Name="EnableAutoWindow60Btn" Content="开启 60 分钟" FontSize="12" Click="OnEnableAutoWindow60Clicked" />
+										<Button x:Name="RevokeAutoWindowBtn" Content="立即撤销" FontSize="12" IsVisible="False" Click="OnRevokeAutoWindowClicked" />
+									</StackPanel>
+								</StackPanel>
+							</Border>
+
+							<Grid ColumnDefinitions="*,Auto">
+								<TextBlock Text="待处理审批" FontWeight="SemiBold" FontSize="13" VerticalAlignment="Center" />
+								<Button Grid.Column="1" Content="刷新" FontSize="12" Padding="8,3" Click="OnRefreshApprovalsClicked" />
+							</Grid>
+							<TextBlock x:Name="NoApprovalsText" Text="当前没有待处理的权限审批。" FontSize="12.5" Opacity="0.65" />
+							<StackPanel x:Name="ApprovalsListPanel" Spacing="8" />
+						</StackPanel>
+
+						<!-- 2) 运行状态抽屉 -->
+						<StackPanel x:Name="StatusPanel" IsVisible="False" Spacing="10">
+							<Border Padding="10" CornerRadius="10" BorderBrush="{DynamicResource ArcBorderBrush}" BorderThickness="1">
+								<StackPanel Spacing="5">
+									<TextBlock Text="宿主与模型内核" FontWeight="SemiBold" FontSize="13" />
+									<TextBlock x:Name="StatusHostSummaryText" Text="读取中…" FontSize="12" Opacity="0.85" TextWrapping="Wrap" />
+									<TextBlock x:Name="StatusUsageSummaryText" Text="" FontSize="12" Opacity="0.75" TextWrapping="Wrap" />
+								</StackPanel>
+							</Border>
+
+							<Grid ColumnDefinitions="*,Auto">
+								<TextBlock Text="通道状态" FontWeight="SemiBold" FontSize="13" VerticalAlignment="Center" />
+								<Button Grid.Column="1" Content="刷新" FontSize="12" Padding="8,3" Click="OnRefreshStatusClicked" />
+							</Grid>
+							<StackPanel x:Name="ChannelsListPanel" Spacing="8" />
+
+							<Border Padding="10" CornerRadius="10" BorderBrush="{DynamicResource ArcBorderBrush}" BorderThickness="1">
+								<StackPanel Spacing="6">
+									<TextBlock Text="快捷运维与入口" FontWeight="SemiBold" FontSize="13" />
+									<Button Content="打开澪的领地目录" HorizontalAlignment="Stretch" Click="OnOpenTerritoryClicked" />
+									<Button Content="打开宿主日志目录" HorizontalAlignment="Stretch" Click="OnOpenLogsClicked" />
+									<Button Content="重建模型内核（Restart Kernel）" HorizontalAlignment="Stretch" Click="OnRestartKernelClicked" />
+									<Button Content="重启本机宿主（Restart Host）" HorizontalAlignment="Stretch" Click="OnRestartHostClicked" />
+									<Button Content="在浏览器打开完整 WebUI 后台" HorizontalAlignment="Stretch" Click="OnOpenWebUiClicked" />
+								</StackPanel>
+							</Border>
+						</StackPanel>
+
+						<!-- 3) 设置抽屉（含开机自启三选一 + 消息通知） -->
+						<StackPanel x:Name="SettingsPanel" IsVisible="False" Spacing="12">
+							<Border Padding="12" CornerRadius="10" BorderBrush="{DynamicResource ArcBorderBrush}" BorderThickness="1">
+								<StackPanel Spacing="8">
+									<TextBlock Text="开机自启（Windows 登录时）" FontWeight="SemiBold" FontSize="13.5" />
+									<TextBlock Text="三选一，修改后立即写入当前用户的开机启动项。" FontSize="11.5" Opacity="0.68" TextWrapping="Wrap" />
+									<RadioButton x:Name="AutoStartOffRadio" GroupName="AutoStart" Content="关闭（不随开机启动）" IsCheckedChanged="OnAutoStartRadioChanged" />
+									<RadioButton x:Name="AutoStartSilentRadio" GroupName="AutoStart" Content="静默启动（仅缩在托盘，不弹窗）" IsCheckedChanged="OnAutoStartRadioChanged" />
+									<RadioButton x:Name="AutoStartShowRadio" GroupName="AutoStart" Content="弹出窗口（开机后自动打开对话窗）" IsCheckedChanged="OnAutoStartRadioChanged" />
+									<TextBlock x:Name="AutoStartHintText" FontSize="11.5" Opacity="0.65" TextWrapping="Wrap" />
+								</StackPanel>
+							</Border>
+
+							<Border Padding="12" CornerRadius="10" BorderBrush="{DynamicResource ArcBorderBrush}" BorderThickness="1">
+								<StackPanel Spacing="8">
+									<TextBlock Text="消息通知（防止看漏澪的消息）" FontWeight="SemiBold" FontSize="13.5" />
+									<CheckBox x:Name="NotificationsEnabledCheck"
+									          Content="当澪主动发消息或需要审批时，在右下角弹出桌面通知"
+									          IsCheckedChanged="OnNotificationSettingChanged" />
+									<CheckBox x:Name="NotificationSoundCheck"
+									          Content="弹出通知时播放系统提示音"
+									          IsCheckedChanged="OnNotificationSettingChanged" />
+									<Button Content="发送一条测试通知" HorizontalAlignment="Left" Click="OnTestNotificationClicked" />
+								</StackPanel>
+							</Border>
+
+							<Border Padding="12" CornerRadius="10" BorderBrush="{DynamicResource ArcBorderBrush}" BorderThickness="1">
+								<StackPanel Spacing="8">
+									<TextBlock Text="外观与窗口" FontWeight="SemiBold" FontSize="13.5" />
+									<TextBlock Text="明暗主题" FontSize="12" Opacity="0.75" />
+									<ComboBox x:Name="AppearanceCombo" HorizontalAlignment="Stretch" SelectionChanged="OnThemeComboChanged">
+										<ComboBoxItem Content="跟随系统" Tag="System" />
+										<ComboBoxItem Content="浅色" Tag="Light" />
+										<ComboBoxItem Content="深色" Tag="Dark" />
+									</ComboBox>
+									<TextBlock Text="强调色" FontSize="12" Opacity="0.75" Margin="0,4,0,0" />
+									<ComboBox x:Name="AccentCombo" HorizontalAlignment="Stretch" SelectionChanged="OnThemeComboChanged">
+										<ComboBoxItem Content="水手蓝（推荐）" Tag="Blue" />
+										<ComboBoxItem Content="中性灰" Tag="Neutral" />
+										<ComboBoxItem Content="靛紫" Tag="Violet" />
+										<ComboBoxItem Content="翠绿" Tag="Green" />
+										<ComboBoxItem Content="暖橙" Tag="Orange" />
+										<ComboBoxItem Content="玫红" Tag="Rose" />
+									</ComboBox>
+								</StackPanel>
+							</Border>
+						</StackPanel>
+
+						<!-- 4) Trace 速览抽屉 -->
+						<StackPanel x:Name="TracePanel" IsVisible="False" Spacing="10">
+							<TextBlock x:Name="TraceSummaryText" Text="暂无可查看的 Trace。" FontSize="12.5" TextWrapping="Wrap" />
+							<StackPanel x:Name="TraceDetailsPanel" Spacing="8" />
+						</StackPanel>
+					</StackPanel>
+				</ScrollViewer>
+			</Grid>
+		</Border>
+	</Grid>
+</Window>
