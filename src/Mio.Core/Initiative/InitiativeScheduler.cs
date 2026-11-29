@@ -65,7 +65,8 @@ public sealed class InitiativeScheduler(Database db, TimeZoneInfo zone, IAgentEn
 		int minimum = (int)config["min_interval_minutes"]!;
 		int maximum = (int)config["max_interval_minutes"]!;
 		double interval = minimum + Random.Shared.NextDouble() * (maximum - minimum);
-		session.Execute("INSERT INTO kv_config VALUES('initiative.next_wake_at',$p0,$p1) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at", JsonSerializer.Serialize(Database.Format(now.AddMinutes(interval))), db.Now);
+		DateTimeOffset next_wake = OffPeakWakePolicy.AlignToNextAllowed(now.AddMinutes(interval));
+		session.Execute("INSERT INTO kv_config VALUES('initiative.next_wake_at',$p0,$p1) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at", JsonSerializer.Serialize(Database.Format(next_wake)), db.Now);
 		if (!manual && next is null) {
 			return null;
 		}
@@ -84,6 +85,9 @@ public sealed class InitiativeScheduler(Database db, TimeZoneInfo zone, IAgentEn
 		}
 		else if (!manual && config.Optional("quiet_until") is string quiet && Parse(quiet) > now) {
 			reason = "quiet_until";
+		}
+		else if (!manual && !OffPeakWakePolicy.IsAllowed(now)) {
+			reason = "outside_off_peak_window";
 		}
 		else if (!manual && !local.IsBetween(start, end)) {
 			reason = "outside_active_hours";

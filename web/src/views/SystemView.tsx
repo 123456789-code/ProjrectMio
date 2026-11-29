@@ -570,6 +570,9 @@ export const SystemView: React.FC<SystemViewProps> = ({ me }) => {
                         />
                       </Field>
                     </div>
+                    <p className="rounded-xl bg-blue-50/70 px-3 py-2 leading-relaxed text-[11px] text-blue-900/80">
+                      强制谷价约束：自动节律唤醒仅在 DeepSeek 谷价时段（北京时间）且同时处于上方活跃时段内触发；工作日 08:45–12:00、13:45–18:00（已于谷变峰前预留 15 分钟）暂停自动唤醒，周末全天谷价。手动触发与定时提醒不受限制。
+                    </p>
                   </div>
 
                   {/* 记忆整理 */}

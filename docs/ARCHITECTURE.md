@@ -310,6 +310,7 @@ E:\code\ProjrectMio\
 - **全部参数热配置**（`kv_config`，彻底废除旧版硬编码）：
   - `initiative.enabled`（默认 `true`）
   - `initiative.active_start` / `active_end`（默认 `"09:00"` – `"23:30"`，支持分钟级 `HH:mm`）
+  - **强制谷价时段约束（`OffPeakWakePolicy`）**：自动节律唤醒（`rhythm`）与上述活跃时段取交集，强制仅在 DeepSeek 峰谷分时定价（北京时间 UTC+8）的谷价安全窗口内执行；工作日（周一至周五）在谷变峰前预留 15 分钟缓冲，禁止于 `08:45–12:00` 与 `13:45–18:00` 自动唤醒，落入该区间的 `next_wake_at` 会自动顺延至下一个谷价起点（`12:00` / `18:00`），周末全天为谷价；手动触发（`manual_trigger`）与定时提醒/个人再唤醒（`reminders`）不受此限制。
   - `initiative.min_interval_minutes` / `max_interval_minutes`（默认 `45` – `120` 分钟随机）
   - `initiative.min_idle_minutes`（默认 `10` 分钟，仅统计与 `owner` 的最近对话）
   - `initiative.unreplied_soft_limit`（默认 `2`：连续主动发给 `owner` 达 2 条未获回复时，进入温和冷却 `unreplied_cooldown_minutes` 默认 `240` 分钟，绝不永久拉黑；`owner` 一回话立刻清零）

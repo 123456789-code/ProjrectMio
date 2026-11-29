@@ -312,4 +312,82 @@ public sealed class Stage3Tests {
 		await AdvanceAsync(1);
 		Assert.Equal(4, engine.Inputs.Count);
 	}
+
+	[Fact]
+	public void OffPeakWakePolicyEnforcesWeekdayPeakAndBufferAndAllowsWeekends() {
+		// 2026-11-23 is Monday in UTC+8.
+		Assert.True(OffPeakWakePolicy.IsAllowed(DateTimeOffset.Parse("2026-11-23T08:44:59+08:00")));
+		Assert.False(OffPeakWakePolicy.IsAllowed(DateTimeOffset.Parse("2026-11-23T08:45:00+08:00")));
+		Assert.False(OffPeakWakePolicy.IsAllowed(DateTimeOffset.Parse("2026-11-23T11:59:59+08:00")));
+		Assert.True(OffPeakWakePolicy.IsAllowed(DateTimeOffset.Parse("2026-11-23T12:00:00+08:00")));
+		Assert.True(OffPeakWakePolicy.IsAllowed(DateTimeOffset.Parse("2026-11-23T13:44:59+08:00")));
+		Assert.False(OffPeakWakePolicy.IsAllowed(DateTimeOffset.Parse("2026-11-23T13:45:00+08:00")));
+		Assert.False(OffPeakWakePolicy.IsAllowed(DateTimeOffset.Parse("2026-11-23T17:59:59+08:00")));
+		Assert.True(OffPeakWakePolicy.IsAllowed(DateTimeOffset.Parse("2026-11-23T18:00:00+08:00")));
+
+		Assert.Equal(
+			DateTimeOffset.Parse("2026-11-23T12:00:00+08:00").ToUniversalTime(),
+			OffPeakWakePolicy.AlignToNextAllowed(DateTimeOffset.Parse("2026-11-23T08:45:00+08:00")));
+		Assert.Equal(
+			DateTimeOffset.Parse("2026-11-23T18:00:00+08:00").ToUniversalTime(),
+			OffPeakWakePolicy.AlignToNextAllowed(DateTimeOffset.Parse("2026-11-23T13:50:00+08:00")));
+
+		// 2026-11-28 (Saturday) and 2026-11-29 (Sunday) are off-peak all day.
+		DateTimeOffset saturday_peak_hour = DateTimeOffset.Parse("2026-11-28T10:30:00+08:00");
+		DateTimeOffset sunday_peak_hour = DateTimeOffset.Parse("2026-11-29T15:30:00+08:00");
+		Assert.True(OffPeakWakePolicy.IsAllowed(saturday_peak_hour));
+		Assert.True(OffPeakWakePolicy.IsAllowed(sunday_peak_hour));
+		Assert.Equal(saturday_peak_hour.ToUniversalTime(), OffPeakWakePolicy.AlignToNextAllowed(saturday_peak_hour));
+		Assert.Equal(sunday_peak_hour.ToUniversalTime(), OffPeakWakePolicy.AlignToNextAllowed(sunday_peak_hour));
+	}
+
+	[Fact]
+	public async Task RhythmWakeIsForcedIntoOffPeakWithBufferWhileManualAndRemindersRunNormally() {
+		var engine = new FakeEngine {
+			Output = "",
+			Tools = (request, token) => request.InvokeAsync("send_message", new JsonObject { ["text"] = "谷价唤醒" }, token)
+		};
+		await using TestHost host = Host(engine);
+		host.CreateAccount("owner");
+		RuntimeConfig config = host.Services.GetRequiredService<RuntimeConfig>();
+		config.Patch(JsonNode.Parse("""{"initiative":{"active_start":"00:00","active_end":"23:00","min_interval_minutes":10,"max_interval_minutes":10,"min_idle_minutes":0,"unreplied_soft_limit":10}}""")!.AsObject());
+		InitiativeScheduler scheduler = host.Services.GetRequiredService<InitiativeScheduler>();
+		using SqlSession session = host.Db.Open();
+
+		// Monday 08:40 +08:00 -> +10m would be 08:50 (inside 15m pre-peak buffer), must align to 12:00 +08:00.
+		host.Clock.Instant = DateTimeOffset.Parse("2026-11-23T08:40:00+08:00").ToUniversalTime();
+		await scheduler.TickAsync(CancellationToken.None);
+		Assert.Equal(
+			Database.Format(DateTimeOffset.Parse("2026-11-23T12:00:00+08:00").ToUniversalTime()),
+			(string?)config.Read()["initiative"]!["next_wake_at"]);
+
+		// Simulate an overdue next_wake_at during Monday 13:50 +08:00 (inside 15m pre-peak buffer before 14:00).
+		host.Clock.Instant = DateTimeOffset.Parse("2026-11-23T13:50:00+08:00").ToUniversalTime();
+		session.Execute("UPDATE kv_config SET value_json=$p0 WHERE key='initiative.next_wake_at'", JsonSerializer.Serialize(Database.Format(host.Clock.Instant.AddMinutes(-1))));
+		await scheduler.TickAsync(CancellationToken.None);
+		Assert.Empty(engine.Inputs);
+		Assert.Equal(1, session.Count("SELECT count(*) FROM initiative_events WHERE trigger_kind='rhythm' AND action_taken='skipped' AND skip_reason='outside_off_peak_window'"));
+		Assert.Equal(
+			Database.Format(DateTimeOffset.Parse("2026-11-23T18:00:00+08:00").ToUniversalTime()),
+			(string?)config.Read()["initiative"]!["next_wake_at"]);
+
+		// Manual trigger and due reminder still execute during peak/buffer hours.
+		await scheduler.TriggerNowAsync(CancellationToken.None);
+		Assert.Single(engine.Inputs);
+		session.Execute("INSERT INTO reminders(reminder_id,purpose,target_conversation_id,topic,due_at,status,created_at) VALUES('rem-peak','reminder','conv:owner','准点提醒',$p0,'pending',$p0)", host.Db.Now);
+		await scheduler.TickAsync(CancellationToken.None);
+		Assert.Equal(2, engine.Inputs.Count);
+		Assert.Equal(1, session.Count("SELECT count(*) FROM reminders WHERE reminder_id='rem-peak' AND status='fired'"));
+
+		// At 18:00 +08:00 (off-peak & inside active hours 00:00-23:00), rhythm wake executes.
+		host.Clock.Instant = DateTimeOffset.Parse("2026-11-23T18:00:00+08:00").ToUniversalTime();
+		await scheduler.TickAsync(CancellationToken.None);
+		Assert.Equal(3, engine.Inputs.Count);
+
+		// At 23:30 +08:00 (off-peak, but outside active_end 23:00), intersection still blocks with outside_active_hours.
+		host.Clock.Instant = DateTimeOffset.Parse("2026-11-23T23:30:00+08:00").ToUniversalTime();
+		await scheduler.TickAsync(CancellationToken.None);
+		Assert.Equal(3, engine.Inputs.Count);
+		Assert.Equal(1, session.Count("SELECT count(*) FROM initiative_events WHERE trigger_kind='rhythm' AND action_taken='skipped' AND skip_reason='outside_active_hours'"));
+	}
 }
