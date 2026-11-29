@@ -1,11 +1,13 @@
 ﻿using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Json;
+using System.Net.WebSockets;
+using System.Text;
 using System.Text.Json.Nodes;
 
 namespace Mio.Tray;
 
-/// <summary>Windows 系统托盘生命周期控制器，负责守护 Mio.Host 子进程、管理右键菜单及免密打开 WebUI。</summary>
+/// <summary>Windows 系统托盘生命周期控制器，负责守护 Mio.Host 子进程、推送实时消息通知、管理右键菜单及免密打开 WebUI。</summary>
 internal sealed class TrayApplication : ApplicationContext {
 	private readonly string Config;
 	private readonly string State;
@@ -13,7 +15,9 @@ internal sealed class TrayApplication : ApplicationContext {
 	private readonly string? PublicUrl;
 	private readonly string? Territory;
 	private readonly HttpClient Client;
+	private readonly CookieContainer StatusCookies = new();
 	private readonly HttpClient StatusClient;
+	private readonly SemaphoreSlim AuthLock = new(1, 1);
 	private readonly Icon AppIcon;
 	private readonly Image? Avatar;
 	private readonly ContextMenuStrip Menu;
@@ -21,8 +25,13 @@ internal sealed class TrayApplication : ApplicationContext {
 	private readonly StatusPopupForm Popup;
 	private readonly System.Windows.Forms.Timer Monitor = new() { Interval = 500 };
 	private readonly ToolStripMenuItem HeaderItem;
+	private readonly ToolStripMenuItem NotifyToggleItem;
+	private readonly SynchronizationContext UiContext;
+	private readonly CancellationTokenSource NotificationCts = new();
 	private Process? Child;
 	private bool StatusAuthenticated;
+	private bool NotificationLoopStarted;
+	private bool PendingBalloonOpenWebUi;
 
 	internal TrayApplication(string config, string state, int port, string? public_url, string? territory) {
 		Config = config;
@@ -30,10 +39,11 @@ internal sealed class TrayApplication : ApplicationContext {
 		Port = port;
 		PublicUrl = public_url;
 		Territory = territory;
+		UiContext = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
 
 		var base_uri = new Uri($"http://127.0.0.1:{port}");
 		Client = new() { BaseAddress = base_uri, Timeout = TimeSpan.FromSeconds(6) };
-		StatusClient = new(new HttpClientHandler { CookieContainer = new CookieContainer(), AllowAutoRedirect = true }) { BaseAddress = base_uri, Timeout = TimeSpan.FromSeconds(5) };
+		StatusClient = new(new HttpClientHandler { CookieContainer = StatusCookies, AllowAutoRedirect = true }) { BaseAddress = base_uri, Timeout = TimeSpan.FromSeconds(5) };
 
 		AppIcon = MioTheme.LoadAppIcon();
 		Avatar = MioTheme.LoadAvatar();
@@ -75,6 +85,11 @@ internal sealed class TrayApplication : ApplicationContext {
 			Menu.Items.Add(new ToolStripMenuItem($"打开公网 ({new Uri(public_url_target).Host})", null, (_, _) => Open(public_url_target)));
 		}
 		Menu.Items.Add(new ToolStripMenuItem("查看运行状态面板", null, async (_, _) => await Popup.ToggleNearTrayAsync()));
+		NotifyToggleItem = new ToolStripMenuItem("消息通知") {
+			Checked = true,
+			CheckOnClick = true
+		};
+		Menu.Items.Add(NotifyToggleItem);
 		Menu.Items.Add(new ToolStripSeparator());
 		if (!string.IsNullOrWhiteSpace(Territory)) {
 			string territory_dir = Territory;
@@ -105,6 +120,12 @@ internal sealed class TrayApplication : ApplicationContext {
 			Popup.Hide();
 			await UiAsync(OpenAsync);
 		};
+		Icon.BalloonTipClicked += async (_, _) => {
+			if (PendingBalloonOpenWebUi) {
+				PendingBalloonOpenWebUi = false;
+				await UiAsync(OpenAsync);
+			}
+		};
 
 		Monitor.Tick += (_, _) => {
 			if (Child is { HasExited: true }) {
@@ -130,7 +151,7 @@ internal sealed class TrayApplication : ApplicationContext {
 		StartChild();
 		Icon.Visible = true;
 		Monitor.Start();
-		_ = AutoOpenOnStartAsync();
+		_ = WaitHostReadyAsync();
 	}
 
 	private void OpenLogs() {
@@ -147,34 +168,57 @@ internal sealed class TrayApplication : ApplicationContext {
 	}
 
 	private async Task QuitAsync() {
+		await NotificationCts.CancelAsync();
 		await StopChildAsync();
 		ExitThread();
 	}
 
-	/// <summary>通过 tray.secret 申请一次性登录票据并用 Cookie 登录本机 API 获取运行状态。</summary>
+	/// <summary>通过 tray.secret 申请一次性登录票据并用 Cookie 登录本机 API。</summary>
+	private async Task<bool> EnsureStatusAuthenticatedAsync(bool force = false, CancellationToken token = default) {
+		if (StatusAuthenticated && !force) {
+			return true;
+		}
+		await AuthLock.WaitAsync(token);
+		try {
+			if (StatusAuthenticated && !force) {
+				return true;
+			}
+			string secret_file = Path.Combine(State, "tray.secret");
+			if (!File.Exists(secret_file)) {
+				StatusAuthenticated = false;
+				return false;
+			}
+			using var req = new HttpRequestMessage(HttpMethod.Post, "/api/auth/tray-ticket");
+			req.Headers.Add("X-Mio-Tray-Secret", (await File.ReadAllTextAsync(secret_file, token)).Trim());
+			using HttpResponseMessage ticket_resp = await StatusClient.SendAsync(req, token);
+			if (!ticket_resp.IsSuccessStatusCode) {
+				StatusAuthenticated = false;
+				return false;
+			}
+			JsonObject? ticket = await ticket_resp.Content.ReadFromJsonAsync<JsonObject>(token);
+			string? login_url = ticket?["login_url"]?.ToString();
+			if (string.IsNullOrWhiteSpace(login_url)) {
+				StatusAuthenticated = false;
+				return false;
+			}
+			using HttpResponseMessage redeem = await StatusClient.GetAsync(login_url, token);
+			StatusAuthenticated = redeem.IsSuccessStatusCode;
+			return StatusAuthenticated;
+		}
+		catch {
+			StatusAuthenticated = false;
+			return false;
+		}
+		finally {
+			AuthLock.Release();
+		}
+	}
+
+	/// <summary>读取本机宿主运行状态。</summary>
 	private async Task<JsonObject?> FetchStatusAsync() {
 		try {
-			if (!StatusAuthenticated) {
-				string secret_file = Path.Combine(State, "tray.secret");
-				if (!File.Exists(secret_file)) {
-					return null;
-				}
-				using var req = new HttpRequestMessage(HttpMethod.Post, "/api/auth/tray-ticket");
-				req.Headers.Add("X-Mio-Tray-Secret", (await File.ReadAllTextAsync(secret_file)).Trim());
-				using HttpResponseMessage ticket_resp = await StatusClient.SendAsync(req);
-				if (!ticket_resp.IsSuccessStatusCode) {
-					return null;
-				}
-				JsonObject? ticket = await ticket_resp.Content.ReadFromJsonAsync<JsonObject>();
-				string? login_url = ticket?["login_url"]?.ToString();
-				if (string.IsNullOrWhiteSpace(login_url)) {
-					return null;
-				}
-				using HttpResponseMessage redeem = await StatusClient.GetAsync(login_url);
-				if (!redeem.IsSuccessStatusCode) {
-					return null;
-				}
-				StatusAuthenticated = true;
+			if (!await EnsureStatusAuthenticatedAsync()) {
+				return null;
 			}
 			using HttpResponseMessage response = await StatusClient.GetAsync("/api/status");
 			if (response.StatusCode == HttpStatusCode.Unauthorized) {
@@ -189,7 +233,7 @@ internal sealed class TrayApplication : ApplicationContext {
 		}
 	}
 
-	private async Task AutoOpenOnStartAsync() {
+	private async Task WaitHostReadyAsync() {
 		string secret = Path.Combine(State, "tray.secret");
 		DateTime deadline = DateTime.UtcNow.AddSeconds(15);
 		while (DateTime.UtcNow < deadline) {
@@ -216,12 +260,142 @@ internal sealed class TrayApplication : ApplicationContext {
 			}
 			if (ready) {
 				HeaderItem.Text = $"御坂澪 · 运行中 (:{Port})";
+				PendingBalloonOpenWebUi = false;
 				Icon.ShowBalloonTip(2500, "御坂澪已上线", "左键单击托盘看状态，双击随时打开工作台。", ToolTipIcon.Info);
-				await UiAsync(OpenAsync);
+				StartNotificationListener();
 				return;
 			}
 			await Task.Delay(350);
 		}
+	}
+
+	private void StartNotificationListener() {
+		if (NotificationLoopStarted) {
+			return;
+		}
+		NotificationLoopStarted = true;
+		_ = Task.Run(() => ListenNotificationsAsync(NotificationCts.Token));
+	}
+
+	/// <summary>后台订阅 /api/ws，收到澪的消息或权限审批请求时弹出 Windows 托盘通知。</summary>
+	private async Task ListenNotificationsAsync(CancellationToken token) {
+		int attempt = 0;
+		while (!token.IsCancellationRequested) {
+			try {
+				if (!await EnsureStatusAuthenticatedAsync(force: attempt > 0, token)) {
+					attempt++;
+					await Task.Delay(Math.Min(15000, 1000 * (1 << Math.Min(attempt - 1, 4))), token);
+					continue;
+				}
+				using var socket = new ClientWebSocket();
+				socket.Options.Cookies = StatusCookies;
+				socket.Options.SetRequestHeader("Origin", $"http://127.0.0.1:{Port}");
+				await socket.ConnectAsync(new Uri($"ws://127.0.0.1:{Port}/api/ws"), token);
+				attempt = 0;
+
+				using var ping_cts = CancellationTokenSource.CreateLinkedTokenSource(token);
+				Task ping_task = Task.Run(async () => {
+					byte[] ping = Encoding.UTF8.GetBytes("""{"type":"ping"}""");
+					while (!ping_cts.Token.IsCancellationRequested && (socket.State == WebSocketState.Open)) {
+						await Task.Delay(TimeSpan.FromSeconds(25), ping_cts.Token);
+						if (socket.State == WebSocketState.Open) {
+							await socket.SendAsync(ping, WebSocketMessageType.Text, true, ping_cts.Token);
+						}
+					}
+				}, ping_cts.Token);
+
+				byte[] buffer = new byte[16 * 1024];
+				using var ms = new MemoryStream();
+				while (!token.IsCancellationRequested && (socket.State == WebSocketState.Open)) {
+					ms.SetLength(0);
+					WebSocketReceiveResult result;
+					do {
+						result = await socket.ReceiveAsync(buffer, token);
+						if (result.MessageType == WebSocketMessageType.Close) {
+							break;
+						}
+						ms.Write(buffer, 0, result.Count);
+					}
+					while (!result.EndOfMessage);
+
+					if (result.MessageType == WebSocketMessageType.Close) {
+						break;
+					}
+					if (result.MessageType == WebSocketMessageType.Text) {
+						HandleWsEvent(Encoding.UTF8.GetString(ms.ToArray()));
+					}
+				}
+
+				await ping_cts.CancelAsync();
+				try {
+					await ping_task;
+				}
+				catch { }
+			}
+			catch (OperationCanceledException) when (token.IsCancellationRequested) {
+				break;
+			}
+			catch {
+				// Reconnect with exponential backoff.
+			}
+
+			if (token.IsCancellationRequested) {
+				break;
+			}
+			attempt++;
+			try {
+				await Task.Delay(Math.Min(15000, 1000 * (1 << Math.Min(attempt - 1, 4))), token);
+			}
+			catch (OperationCanceledException) {
+				break;
+			}
+		}
+	}
+
+	private void HandleWsEvent(string json) {
+		try {
+			JsonObject? envelope = JsonNode.Parse(json) as JsonObject;
+			string? event_name = envelope?["event"]?.ToString();
+			JsonObject? data = envelope?["data"] as JsonObject;
+			if (string.IsNullOrWhiteSpace(event_name) || data is null) {
+				return;
+			}
+
+			if (event_name == "message.created") {
+				string? conv_id = data["conversation_id"]?.ToString();
+				JsonObject? msg = data["message"] as JsonObject;
+				string? sender_kind = msg?["sender_kind"]?.ToString();
+				if ((conv_id == "conv:owner") && string.Equals(sender_kind, "mio", StringComparison.OrdinalIgnoreCase)) {
+					string sender = msg?["sender_display_name"]?.ToString() ?? "御坂澪";
+					string raw_text = msg?["content_text"]?.ToString()?.Trim() ?? string.Empty;
+					string preview = string.IsNullOrWhiteSpace(raw_text)
+						? "发来了一条新消息，点击打开查看。"
+						: raw_text.Length > 120 ? raw_text[..120] + "…" : raw_text;
+					ShowTrayNotification(sender, preview, ToolTipIcon.Info);
+				}
+			}
+			else if (event_name == "approval.requested") {
+				string tool = data["tool_name"]?.ToString() ?? "高权工具";
+				string reason = data["reason"]?.ToString()?.Trim() ?? data["scope_summary"]?.ToString()?.Trim() ?? "需要你的权限确认，点击打开处理。";
+				if (reason.Length > 120) {
+					reason = reason[..120] + "…";
+				}
+				ShowTrayNotification($"御坂澪 · 权限审批 ({tool})", reason, ToolTipIcon.Warning);
+			}
+		}
+		catch {
+			// Ignore malformed frames.
+		}
+	}
+
+	private void ShowTrayNotification(string title, string body, ToolTipIcon icon) {
+		UiContext.Post(_ => {
+			if (!NotifyToggleItem.Checked) {
+				return;
+			}
+			PendingBalloonOpenWebUi = true;
+			Icon.ShowBalloonTip(6000, title, body, icon);
+		}, null);
 	}
 
 	internal static async Task OpenBrowserAsync(string state, int port) {
@@ -319,6 +493,9 @@ internal sealed class TrayApplication : ApplicationContext {
 
 	protected override void Dispose(bool disposing) {
 		if (disposing) {
+			NotificationCts.Cancel();
+			NotificationCts.Dispose();
+			AuthLock.Dispose();
 			Monitor.Dispose();
 			Popup.Dispose();
 			Icon.Dispose();
