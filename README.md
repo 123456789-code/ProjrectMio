@@ -1,11 +1,18 @@
 # ProjectMio · 御坂澪
 
+> **状态：已归档 / 休眠（Archived on 2026-12-01）**
+>
+> ProjectMio 是我在个人 AI 陪伴与自主 Agent 架构上的一次完整探索，实现了五层记忆衰减、POI 自主活动、真插件化多通道、本地离线托管与原生桌面客户端。
+>
+> 随着通用大模型能力的演进与交互方式的变化，我决定让御坂澪在这个稳定且完整的节点上正式进入休眠，不再继续追加工程特性。感谢这段开发与陪伴的时光，本仓库将作为只读纪念与技术参考永久保留。
+
 全新的跨平台、真插件化、五层记忆衰减与自主活动框架（C# / .NET 10 / ASP.NET Core / SQLite）。
 
 ## 项目结构
 
 - `src/Mio.Core`：核心领域、单库 SQLite + FTS5、五层记忆与衰减整理、POI 自主活动、自然聊天流、16 个宿主原生工具、`IAgentEngine`（DSH-ACP + DeepSeek API）与动态插件加载（零通道耦合）
 - `src/Mio.Host`：跨平台（Windows / Linux）ASP.NET Core 宿主（REST + `/api/ws` 实时推送 + 反代 `ForwardedHeaders` + 静态托管 `web/dist`）
+- `src/Mio.Desktop`：基于 Avalonia / TKCode.Arc 的原生桌面托盘与聊天客户端（Markdown 渲染、图片灯箱、实时通知与状态/审批抽屉）
 - `src/Mio.Channels.QQ`：完全独立的 NapCat/OneBot11 插件（不引用不加载时核心系统 100% 完整运行；严禁 QQ 审批）
 - `src/Mio.Channels.Telegram`：独立的 Telegram Bot 长轮询通道插件
 - `src/Mio.Plugins.Cloudflare`：Cloudflare Tunnel 公网穿透守护插件
